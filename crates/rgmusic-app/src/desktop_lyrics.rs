@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgba, Context, FocusHandle, Focusable, MouseButton, Render, Window,
+    div, px, rgba, Context, FocusHandle, Focusable, Render, Window,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -330,25 +330,33 @@ impl Render for DesktopLyricsView {
                     .justify_center()
                     .gap_1()
                     .child(
-                        div()
-                            .px(px(18.0))
-                            .py(px(6.0))
-                            .rounded_full()
-                            .bg(rgba(0x00000066))
-                            .text_size(px(font))
-                            .on_mouse_down(
-                                MouseButton::Left,
+                        {
+                            let pill = div()
+                                .id("lyrics-drag")
+                                .px(px(18.0))
+                                .py(px(6.0))
+                                .rounded_full()
+                                .bg(rgba(0x00000066))
+                                .text_size(px(font));
+                            #[cfg(windows)]
+                            let pill = pill.when(!locked, |this| {
+                                this.window_control_area(gpui::WindowControlArea::Drag)
+                            });
+                            #[cfg(not(windows))]
+                            let pill = pill.on_mouse_down(
+                                gpui::MouseButton::Left,
                                 cx.listener(move |_, _: &gpui::MouseDownEvent, window, _| {
                                     if !locked {
                                         window.start_window_move();
                                     }
                                 }),
-                            )
-                            .child(if self.text.is_empty() {
+                            );
+                            pill.child(if self.text.is_empty() {
                                 self.title.clone()
                             } else {
                                 self.text.clone()
-                            }),
+                            })
+                        }
                     )
                     .when(!self.trans.is_empty(), |this| {
                         this.child(

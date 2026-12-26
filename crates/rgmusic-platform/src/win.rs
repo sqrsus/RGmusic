@@ -123,6 +123,31 @@ pub fn show_window(hwnd: isize, show: bool) {
 #[cfg(not(windows))]
 pub fn show_window(_hwnd: isize, _show: bool) {}
 
+/// Toggle the maximized/restored state of a window.
+///
+/// GPUI 0.3 on Windows implements `Window::zoom_window()` as a one-way
+/// `SW_MAXIMIZE`, so a custom titlebar button must inspect `IsZoomed` itself
+/// to be able to restore the window on the second click.
+#[cfg(windows)]
+pub fn toggle_maximize(hwnd: isize) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IsZoomed, ShowWindowAsync, SW_MAXIMIZE, SW_RESTORE,
+    };
+    let hwnd = HWND(hwnd as *mut _);
+    unsafe {
+        let cmd = if IsZoomed(hwnd).as_bool() {
+            SW_RESTORE
+        } else {
+            SW_MAXIMIZE
+        };
+        let _ = ShowWindowAsync(hwnd, cmd);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn toggle_maximize(_hwnd: isize) {}
+
 /// Restore, show and focus a window by HWND.
 #[cfg(windows)]
 pub fn restore_window(hwnd: isize) {

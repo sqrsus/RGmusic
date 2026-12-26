@@ -13,8 +13,8 @@ use gpui::prelude::*;
 use gpui::{
     anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient, px, relative, rgba, svg, uniform_list, Anchor, AnyElement, App, Bounds,
     Context, Entity, FocusHandle, Focusable, Image, ImageFormat, ImageSource, ObjectFit, IntoElement, MouseButton, SharedString, point, size,
-    Stateful, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions,
+    Stateful, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowHandle, WindowKind, WindowOptions,
 };
 
 use rgmusic_platform::hotkeys::HotkeyAction;
@@ -2666,17 +2666,23 @@ impl MainWindow {
             })
             .border_b_1()
             .border_color(if t.is_liquid() { t.border_strong } else { t.border })
-            .child(
-                div()
+            .child({
+                let drag_area = div()
                     .id("titlebar-drag")
                     .flex()
                     .items_center()
                     .gap_2()
                     .h_full()
                     .flex_1()
-                    .on_mouse_down(MouseButton::Left, |_, window, _| {
-                        window.start_window_move();
-                    })
+                    // On Windows this makes WM_NCHITTEST report HTCAPTION,
+                    // letting the OS handle dragging, double-click and snap.
+                    // GPUI start_window_move() is a no-op on Windows.
+                    .window_control_area(WindowControlArea::Drag);
+                #[cfg(not(windows))]
+                let drag_area = drag_area.on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.start_window_move();
+                });
+                drag_area
                     .child(self.render_theme_crest(24.0))
                     .child(
                         div()
@@ -2684,8 +2690,8 @@ impl MainWindow {
                             .text_color(t.text)
                             .child("RGmusic"),
                     )
-                    .child(ui::chip("GPUI · P6", t, true)),
-            )
+                    .child(ui::chip("GPUI · P6", t, true))
+            })
             .child(
                 div()
                     .flex()
@@ -2713,8 +2719,14 @@ impl MainWindow {
                             .on_click(|_, window, _| window.minimize_window()),
                     )
                     .child(
-                        ui::icon_button("tb-max", "□", t, false, 34.0, 13.0)
-                            .on_click(|_, window, _| window.zoom_window()),
+                        ui::icon_button("tb-max", "□", t, false, 34.0, 13.0).on_click(
+                            |_, window, _| {
+                                #[cfg(windows)]
+                                rgmusic_platform::win::toggle_maximize(window_hwnd(window));
+                                #[cfg(not(windows))]
+                                window.zoom_window();
+                            },
+                        ),
                     )
                     .child(
                         ui::icon_button("tb-close", "✕", t, false, 34.0, 13.0)
@@ -6258,10 +6270,23 @@ impl MainWindow {
                     .px(px(8.0))
                     .text_size(px(10.5))
                     .text_color(t.text_muted)
-                    .on_mouse_down(MouseButton::Left, cx.listener(|_, _, window, _| {
-                        window.start_window_move();
-                    }))
-                    .child("RGmusic · Mini")
+                    .child({
+                        let drag_area = div()
+                            .id("mini-drag")
+                            .flex()
+                            .items_center()
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag);
+                        #[cfg(not(windows))]
+                        let drag_area = drag_area.on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|_, _, window, _| {
+                                window.start_window_move();
+                            }),
+                        );
+                        drag_area.child("RGmusic · Mini")
+                    })
                     .child(
                         div()
                             .id("mini-close")
