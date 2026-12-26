@@ -14,15 +14,14 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use gpui::{
-    hash, App, AppContext, Entity, ImageCache, ImageCacheError, ImageCacheItem, ImgResourceLoader,
-    RenderImage, Resource, Window,
+    hash, App, AppContext, Entity, ImageCache, ImageCacheError, ImageCacheItem, RenderImage, Resource,
+    Window,
 };
 
 /// Conservative per-entry footprint before decoding finishes (256 KB).
 const PLACEHOLDER_BYTES: u64 = 256 * 1024;
 
 struct Entry {
-    resource: Resource,
     item: ImageCacheItem,
     bytes: u64,
 }
@@ -70,8 +69,6 @@ impl BoundedImageCache {
         if let Some(Ok(image)) = entry.item.get() {
             cx.drop_image(image, None);
         }
-        // Defensive cleanup in case the same resource was also touched via default use_asset.
-        cx.remove_asset::<ImgResourceLoader>(&entry.resource);
     }
 
     fn release_all(&mut self, cx: &mut App) {
@@ -111,7 +108,6 @@ impl ImageCache for BoundedImageCache {
             self.entries.insert(
                 key,
                 Entry {
-                    resource: resource.clone(),
                     item,
                     bytes: PLACEHOLDER_BYTES,
                 },

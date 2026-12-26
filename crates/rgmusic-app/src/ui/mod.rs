@@ -245,6 +245,7 @@ pub fn toast(theme: Theme, message: SharedString) -> Div {
 
 pub fn modal_card(theme: Theme, width: f32, title: SharedString) -> Div {
     card(theme)
+        .occlude()
         .w(px(width))
         .p(px(20.0))
         .gap_4()

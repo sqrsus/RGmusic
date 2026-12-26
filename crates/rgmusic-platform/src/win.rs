@@ -185,3 +185,143 @@ pub fn find_window_by_title(title: &str) -> isize {
 pub fn find_window_by_title(_title: &str) -> isize {
     0
 }
+
+/// Set or clear the X11 `ShapeInput` region on a lyrics window so that a locked
+/// lyrics overlay lets mouse clicks pass through to windows beneath it.
+///
+/// Uses XFixes over GPUI's existing XCB connection (`xcb_xfixes_*` functions are
+/// loaded dynamically from `libxcb-xfixes.so.0`, which is part of standard desktop
+/// stacks; no libxcb-xfixes-devel package is needed at build time). Setting region
+/// `0` (XCB_NONE) restores the default input region (the bounding shape).
+#[cfg(target_os = "linux")]
+pub fn set_x11_lyrics_click_through(
+    conn: *mut std::ffi::c_void,
+    xid: u32,
+    click_through: bool,
+) {
+    use std::ffi::{c_char, c_int, c_void};
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    struct RegionCookie(u32);
+    #[repr(C)]
+    struct VoidCookie(u32);
+
+    type CreateRegionFn = unsafe extern "C" fn(*mut c_void, u32, u32, *const c_void) -> RegionCookie;
+    type SetShapeRegionFn = unsafe extern "C" fn(*mut c_void, u32, u8, i32, i32, u32) -> VoidCookie;
+    type DestroyRegionFn = unsafe extern "C" fn(*mut c_void, u32) -> VoidCookie;
+
+    struct XFixesApi {
+        create_region: CreateRegionFn,
+        set_window_shape_region: SetShapeRegionFn,
+        destroy_region: DestroyRegionFn,
+    }
+
+    unsafe extern "C" {
+        fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    }
+    #[link(name = "xcb")]
+    unsafe extern "C" {
+        fn xcb_flush(conn: *mut c_void) -> c_int;
+        fn xcb_generate_id(conn: *mut c_void) -> u32;
+    }
+
+    if conn.is_null() || xid == 0 {
+        return;
+    }
+
+    static API: OnceLock<Option<XFixesApi>> = OnceLock::new();
+    let api = API.get_or_init(|| unsafe {
+        let lib_name = c"libxcb-xfixes.so.0";
+        // RTLD_NOW = 2; intentionally never dlclose: XFixes is needed for app lifetime.
+        let handle = dlopen(lib_name.as_ptr(), 2);
+        if handle.is_null() {
+            log::warn!("[win] libxcb-xfixes.so.0 not available; X11 lyrics click-through disabled");
+            return None;
+        }
+        let load = |name: &std::ffi::CStr| -> *mut c_void { dlsym(handle, name.as_ptr()) };
+        let p1 = load(c"xcb_xfixes_create_region");
+        let p2 = load(c"xcb_xfixes_set_window_shape_region_checked");
+        let p3 = load(c"xcb_xfixes_destroy_region");
+        if p1.is_null() || p2.is_null() || p3.is_null() {
+            log::warn!("[win] XFixes symbols missing; X11 lyrics click-through disabled");
+            return None;
+        }
+        Some(XFixesApi {
+            create_region: std::mem::transmute::<*mut c_void, CreateRegionFn>(p1),
+            set_window_shape_region: std::mem::transmute::<*mut c_void, SetShapeRegionFn>(p2),
+            destroy_region: std::mem::transmute::<*mut c_void, DestroyRegionFn>(p3),
+        })
+    });
+    let Some(api) = api else { return };
+
+    unsafe extern "C" {
+        fn xcb_request_check(c: *mut c_void, sequence: u32) -> *mut c_void;
+        fn free(p: *mut c_void);
+    }
+
+    const SHAPE_INPUT: u8 = 2; // X11/extensions/shapeconst.h: ShapeInput
+    unsafe {
+        let log_xcb_err = |seq: u32, label: &str| {
+            let err_ptr = xcb_request_check(conn, seq);
+            if !err_ptr.is_null() {
+                let raw = std::slice::from_raw_parts(err_ptr as *const u8, 12);
+                let ecode = raw[1];
+                let seqn = u16::from_ne_bytes([raw[2], raw[3]]);
+                let minor = u16::from_ne_bytes([raw[8], raw[9]]);
+                let major = raw[10];
+                log::warn!(
+                    "[win] XFixes {label} failed: err={ecode} seq={seqn} major={major} minor={minor} conn={conn:p} xid={xid}"
+                );
+                free(err_ptr);
+            } else {
+                log::debug!(
+                    "[win] XFixes {label} ok: conn={conn:p} xid={xid} click_through={click_through}"
+                );
+            }
+        };
+        if click_through {
+            let region_id = xcb_generate_id(conn);
+            if region_id != 0 {
+                // xcb_xfixes_create_region takes the region XID as `region_id` and
+                // returns a cookie holding only the request sequence number; the
+                // region resource itself must be referenced by `region_id`.
+                (api.create_region)(conn, region_id, 0, std::ptr::null());
+                let cookie = (api.set_window_shape_region)(conn, xid, SHAPE_INPUT, 0, 0, region_id);
+                (api.destroy_region)(conn, region_id);
+                xcb_flush(conn);
+                log_xcb_err(cookie.0, "set_window_shape_region(empty)");
+            }
+        } else {
+            let cookie = (api.set_window_shape_region)(conn, xid, SHAPE_INPUT, 0, 0, 0);
+            xcb_flush(conn);
+            log_xcb_err(cookie.0, "set_window_shape_region(default)");
+            return;
+        }
+        xcb_flush(conn);
+    }
+}
+
+/// Map or unmap an X11 lyrics overlay window without closing it.
+#[cfg(target_os = "linux")]
+pub fn set_x11_lyrics_visible(conn: *mut std::ffi::c_void, xid: u32, visible: bool) {
+    use std::ffi::{c_int, c_void};
+    #[link(name = "xcb")]
+    unsafe extern "C" {
+        fn xcb_map_window(conn: *mut c_void, window: u32) -> u32;
+        fn xcb_unmap_window(conn: *mut c_void, window: u32) -> u32;
+        fn xcb_flush(conn: *mut c_void) -> c_int;
+    }
+    if conn.is_null() || xid == 0 {
+        return;
+    }
+    unsafe {
+        if visible {
+            xcb_map_window(conn, xid);
+        } else {
+            xcb_unmap_window(conn, xid);
+        }
+        xcb_flush(conn);
+    }
+}

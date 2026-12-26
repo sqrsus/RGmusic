@@ -1,7 +1,8 @@
 use std::ops::Range;
+use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
+    App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
     SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
@@ -25,6 +26,7 @@ actions!(
         Cut,
         Copy,
         Submit,
+        InsertSpace,
     ]
 );
 
@@ -37,9 +39,10 @@ pub struct TextInput {
     marked_range: Option<Range<usize>>,
     last_layout: Option<ShapedLine>,
     last_bounds: Option<Bounds<Pixels>>,
+    scroll_offset: Pixels,
     is_selecting: bool,
     pub on_change: Option<Box<dyn Fn(SharedString, &mut Window, &mut App) + 'static>>,
-    pub on_submit: Option<Box<dyn Fn(SharedString, &mut Window, &mut App) + 'static>>,
+    pub on_submit: Option<Rc<dyn Fn(SharedString, &mut Window, &mut App) + 'static>>,
 }
 
 impl TextInput {
@@ -60,9 +63,10 @@ impl TextInput {
             marked_range: None,
             last_layout: None,
             last_bounds: None,
+            scroll_offset: px(0.0),
             is_selecting: false,
             on_change: Some(Box::new(on_change)),
-            on_submit: Some(Box::new(on_submit)),
+            on_submit: Some(Rc::new(on_submit)),
         }
     }
 
@@ -80,10 +84,8 @@ impl TextInput {
     }
 
 
-    fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(cb) = &self.on_submit {
-            cb(self.content.clone(), window, cx);
-        }
+    fn insert_space(&mut self, _: &InsertSpace, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_text_in_range(None, " ", window, cx);
     }
 
     fn left(&mut self, _: &Left, window: &mut Window, cx: &mut Context<Self>) {
@@ -173,6 +175,9 @@ impl TextInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.is_selecting && event.pressed_button != Some(MouseButton::Left) {
+            self.is_selecting = false;
+        }
         if self.is_selecting {
             self.select_to(self.index_for_mouse_position(event.position), window, cx);
         }
@@ -230,7 +235,7 @@ impl TextInput {
         if position.y > bounds.bottom() {
             return self.content.len();
         }
-        line.closest_index_for_x(position.x - bounds.left())
+        line.closest_index_for_x(position.x - bounds.left() + self.scroll_offset)
     }
 
     fn select_to(&mut self, offset: usize, window: &Window, cx: &mut Context<Self>) {
@@ -444,11 +449,11 @@ impl EntityInputHandler for TextInput {
         let range = self.range_from_utf16(&range_utf16);
         Some(Bounds::from_corners(
             point(
-                bounds.left() + last_layout.x_for_index(range.start),
+                bounds.left() - self.scroll_offset + last_layout.x_for_index(range.start),
                 bounds.top(),
             ),
             point(
-                bounds.left() + last_layout.x_for_index(range.end),
+                bounds.left() - self.scroll_offset + last_layout.x_for_index(range.end),
                 bounds.bottom(),
             ),
         ))
@@ -473,12 +478,13 @@ impl EntityInputHandler for TextInput {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let line_point = self.last_bounds?.localize(&point)?;
+        let line_x = line_point.x + self.scroll_offset;
         let last_layout = self.last_layout.as_ref()?;
 
         if last_layout.text != self.content {
             return None;
         }
-        let utf8_index = last_layout.closest_index_for_x(line_point.x);
+        let utf8_index = last_layout.closest_index_for_x(line_x);
         Some(self.offset_to_utf16(utf8_index))
     }
 }
@@ -491,6 +497,7 @@ struct PrepaintState {
     line: Option<ShapedLine>,
     cursor: Option<PaintQuad>,
     selection: Option<PaintQuad>,
+    scroll_offset: Pixels,
 }
 
 impl Element for TextElement {
@@ -536,7 +543,7 @@ impl Element for TextElement {
         let (display_text, text_color) = if content.is_empty() {
             (input.placeholder.clone(), style.color.opacity(0.4))
         } else {
-            (content, style.color)
+            (content.clone(), style.color)
         };
 
         let run = TextRun {
@@ -580,12 +587,32 @@ impl Element for TextElement {
             .shape_line(display_text, font_size, &runs, None);
 
         let cursor_pos = line.x_for_index(cursor);
+        let visible_width = bounds.size.width.max(px(1.0));
+        let mut scroll_offset = input.scroll_offset;
+        if content.is_empty() {
+            scroll_offset = px(0.0);
+        } else {
+            let right_edge = cursor_pos - scroll_offset;
+            let max_visible_x = (visible_width - px(8.0)).max(px(1.0));
+            if right_edge < px(2.0) {
+                scroll_offset = (cursor_pos - px(2.0)).max(px(0.0));
+            } else if right_edge > max_visible_x {
+                scroll_offset = cursor_pos - max_visible_x;
+            }
+            let max_scroll = (line.width - visible_width + px(6.0)).max(px(0.0));
+            if scroll_offset < px(0.0) {
+                scroll_offset = px(0.0);
+            } else if scroll_offset > max_scroll {
+                scroll_offset = max_scroll;
+            }
+        }
+        let text_left = bounds.left() - scroll_offset;
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
                 Some(fill(
                     Bounds::new(
-                        point(bounds.left() + cursor_pos, bounds.top()),
+                        point(text_left + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
                     rgb(0x3b82f6),
@@ -596,11 +623,11 @@ impl Element for TextElement {
                 Some(fill(
                     Bounds::from_corners(
                         point(
-                            bounds.left() + line.x_for_index(selected_range.start),
+                            text_left + line.x_for_index(selected_range.start),
                             bounds.top(),
                         ),
                         point(
-                            bounds.left() + line.x_for_index(selected_range.end),
+                            text_left + line.x_for_index(selected_range.end),
                             bounds.bottom(),
                         ),
                     ),
@@ -613,6 +640,7 @@ impl Element for TextElement {
             line: Some(line),
             cursor,
             selection,
+            scroll_offset,
         }
     }
 
@@ -632,28 +660,33 @@ impl Element for TextElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        if let Some(selection) = prepaint.selection.take() {
-            window.paint_quad(selection)
-        }
-        if let Some(line) = prepaint.line.take() {
-            if let Err(err) = line.paint(
-                bounds.origin,
-                window.line_height(),
-                gpui::TextAlign::Left,
-                None,
-                window,
-                cx,
-            ) {
-                log::warn!("[text_input] 文本行绘制失败: {err}");
+        let scroll_offset = prepaint.scroll_offset;
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            if let Some(selection) = prepaint.selection.take() {
+                window.paint_quad(selection)
             }
+            if let Some(line) = prepaint.line.as_ref() {
+                if let Err(err) = line.paint(
+                    point(bounds.left() - scroll_offset, bounds.top()),
+                    window.line_height(),
+                    gpui::TextAlign::Left,
+                    None,
+                    window,
+                    cx,
+                ) {
+                    log::warn!("[text_input] 文本行绘制失败: {err}");
+                }
 
-            if focus_handle.is_focused(window) {
-                if let Some(cursor) = prepaint.cursor.take() {
-                    window.paint_quad(cursor);
+                if focus_handle.is_focused(window) {
+                    if let Some(cursor) = prepaint.cursor.take() {
+                        window.paint_quad(cursor);
+                    }
                 }
             }
-
+        });
+        if let Some(line) = prepaint.line.take() {
             self.input.update(cx, |input, _cx| {
+                input.scroll_offset = scroll_offset;
                 input.last_layout = Some(line);
                 input.last_bounds = Some(bounds);
             });
@@ -663,6 +696,7 @@ impl Element for TextElement {
 
 impl Render for TextInput {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let submit_weak = cx.entity().downgrade();
         div()
             .flex()
             .key_context("TextInput")
@@ -680,7 +714,17 @@ impl Render for TextInput {
             .on_action(cx.listener(Self::paste))
             .on_action(cx.listener(Self::cut))
             .on_action(cx.listener(Self::copy))
-            .on_action(cx.listener(Self::submit))
+            .on_action(move |_: &Submit, window: &mut Window, cx: &mut App| {
+                if let Some(entity) = submit_weak.upgrade() {
+                    let (cb, text) = entity.read_with(cx, |input, _| {
+                        (input.on_submit.clone(), input.content.clone())
+                    });
+                    if let Some(cb) = cb {
+                        cb(text, window, cx);
+                    }
+                }
+            })
+            .on_action(cx.listener(Self::insert_space))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
@@ -693,6 +737,7 @@ impl Render for TextInput {
                     .w_full()
                     .px(px(10.))
                     .py(px(8.))
+                    .overflow_hidden()
                     .child(TextElement { input: cx.entity() }),
             )
     }

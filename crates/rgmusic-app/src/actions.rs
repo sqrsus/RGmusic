@@ -50,6 +50,7 @@ pub fn bindings() -> Vec<KeyBinding> {
         KeyBinding::new("ctrl-v", text_input::Paste, Some("TextInput")),
         KeyBinding::new("ctrl-c", text_input::Copy, Some("TextInput")),
         KeyBinding::new("ctrl-x", text_input::Cut, Some("TextInput")),
+        KeyBinding::new("space", text_input::InsertSpace, Some("TextInput")),
         KeyBinding::new("enter", text_input::Submit, Some("TextInput")),
     ]
 }

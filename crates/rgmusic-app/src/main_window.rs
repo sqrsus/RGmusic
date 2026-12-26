@@ -107,6 +107,109 @@ fn reorder_queue(queue: &mut Vec<i64>, queue_pos: &mut usize, from: usize, to: u
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum QueueRemoveEffect {
+    Keep,
+    Play(usize),
+    Stop,
+}
+
+fn queue_remove_item(
+    queue: &mut Vec<i64>,
+    queue_pos: &mut usize,
+    pos: usize,
+    playing: bool,
+) -> QueueRemoveEffect {
+    if pos >= queue.len() {
+        return QueueRemoveEffect::Keep;
+    }
+    let removed_current = pos == *queue_pos;
+    queue.remove(pos);
+    if queue.is_empty() {
+        *queue_pos = 0;
+        return if removed_current {
+            QueueRemoveEffect::Stop
+        } else {
+            QueueRemoveEffect::Keep
+        };
+    }
+    if removed_current {
+        let next_pos = pos.min(queue.len() - 1);
+        *queue_pos = next_pos;
+        if playing {
+            QueueRemoveEffect::Play(next_pos)
+        } else {
+            QueueRemoveEffect::Stop
+        }
+    } else {
+        if pos < *queue_pos {
+            *queue_pos -= 1;
+        }
+        *queue_pos = (*queue_pos).min(queue.len() - 1);
+        QueueRemoveEffect::Keep
+    }
+}
+
+/// Insert/move `track_id` immediately after the currently playing queue entry
+/// (matching the original `playNext` behaviour: the current song is not
+/// interrupted, and both manual next and natural track end play it next).
+/// Returns `Some(insert_at)` on success, or `None` when `track_id` is already
+/// the current track.
+fn queue_play_next(
+    queue: &mut Vec<i64>,
+    queue_pos: &mut usize,
+    current_track_id: Option<i64>,
+    track_id: i64,
+) -> Option<usize> {
+    if current_track_id == Some(track_id) {
+        return None;
+    }
+    let mut anchor = current_track_id
+        .and_then(|cid| queue.iter().position(|&qid| qid == cid))
+        .or_else(|| {
+            if queue.is_empty() {
+                None
+            } else {
+                Some((*queue_pos).min(queue.len() - 1))
+            }
+        });
+    let mut i = 0;
+    while i < queue.len() {
+        if queue[i] == track_id {
+            queue.remove(i);
+            if let Some(a) = anchor {
+                if i < a {
+                    anchor = Some(a - 1);
+                }
+            }
+            if i < *queue_pos {
+                *queue_pos -= 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    let insert_at = match anchor {
+        Some(a) => (a + 1).min(queue.len()),
+        None => (*queue_pos + 1).min(queue.len()),
+    };
+    queue.insert(insert_at, track_id);
+    Some(insert_at)
+}
+
+fn with_window_drag<T: gpui::InteractiveElement>(el: T) -> T {
+    let el = el.window_control_area(gpui::WindowControlArea::Drag);
+    #[cfg(not(windows))]
+    let el = el.on_mouse_down(gpui::MouseButton::Left, |e: &gpui::MouseDownEvent, window, _| {
+        if e.click_count == 2 {
+            window.zoom_window();
+        } else {
+            window.start_window_move();
+        }
+    });
+    el
+}
+
 pub struct PlatformHandles {
     pub tray: Option<Arc<TrayService>>,
     pub hotkeys: Option<Arc<rgmusic_platform::hotkeys::HotkeyService>>,
@@ -131,7 +234,6 @@ pub struct MainWindow {
     folder_rx: Receiver<PathBuf>,
     scan: Option<ScanState>,
     current: Option<usize>,
-    up_next: Option<i64>,
     queue: Vec<i64>,
     queue_pos: usize,
     fail_streak: u32,
@@ -308,13 +410,19 @@ impl MainWindow {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
+        let weak_self = cx.weak_entity();
         let search = cx.new(|cx| {
+            let weak = weak_self.clone();
             TextInput::new(
                 "搜索歌曲、歌手或专辑",
                 "",
                 cx,
                 |_text, _window, _cx| {},
-                |_text, _window, _cx| {},
+                move |_text, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.focus_handle.focus(window, cx);
+                    });
+                },
             )
         });
         let search_sub = cx.observe(&search, |this: &mut Self, input, cx| {
@@ -322,12 +430,20 @@ impl MainWindow {
             cx.notify();
         });
         let online_search = cx.new(|cx| {
+            let weak = weak_self.clone();
             TextInput::new(
                 "搜索在线曲库（回车或点击搜索）",
                 "",
                 cx,
                 |_text, _window, _cx| {},
-                |_text, _window, _cx| {},
+                move |text, _window, cx| {
+                    let query = text.trim().to_string();
+                    let _ = weak.update(cx, |this, cx| {
+                        this.online_query = query;
+                        this.run_online_search();
+                        cx.notify();
+                    });
+                },
             )
         });
         let online_search_sub = cx.observe(&online_search, |this: &mut Self, input, cx| {
@@ -340,19 +456,38 @@ impl MainWindow {
         let nav_query = cx.new(|cx| TextInput::new("搜索 Navidrome 曲库", "", cx, |_, _, _| {}, |_, _, _| {}));
         let bili_input = cx.new(|cx| TextInput::new("B 站视频 / 收藏夹 / UP 主链接", "", cx, |_, _, _| {}, |_, _, _| {}));
         let quick_search = cx.new(|cx| {
+            let weak = weak_self.clone();
             TextInput::new(
                 "搜索本地歌曲、歌手、专辑，或跳转在线搜索…",
                 "",
                 cx,
                 |_text, _window, _cx| {},
-                |_text, _window, _cx| {},
+                move |_text, window, cx| {
+                    let _ = weak.update(cx, |this, cx| {
+                        this.submit_quick_search(window, cx);
+                    });
+                },
             )
         });
         let quick_search_sub = cx.observe(&quick_search, |this: &mut Self, input, cx| {
             this.quick_search_query = input.read(cx).text().to_string();
             cx.notify();
         });
-        let playlist_input = cx.new(|cx| TextInput::new("歌单名称", "", cx, |_, _, _| {}, |_, _, _| {}));
+        let playlist_input = cx.new(|cx| {
+            let weak = weak_self.clone();
+            TextInput::new(
+                "歌单名称",
+                "",
+                cx,
+                |_, _, _| {},
+                move |text, window, cx| {
+                    let name = text.to_string();
+                    let _ = weak.update(cx, |this, cx| {
+                        this.create_playlist_named(&name, window, cx);
+                    });
+                },
+            )
+        });
 
         let PlatformHandles {
             tray,
@@ -481,7 +616,6 @@ impl MainWindow {
             folder_rx,
             scan,
             current,
-            up_next: None,
             queue,
             queue_pos,
             fail_streak: 0,
@@ -1505,6 +1639,7 @@ impl MainWindow {
     }
 
     fn run_online_search(&mut self) {
+        self.online_bootstrapped = true;
         self.reset_online_list_state();
         self.online_section = OnlineSection::Search;
         self.online_tracks.clear();
@@ -1834,19 +1969,16 @@ impl MainWindow {
 
     fn play_queue_pos(&mut self, pos: usize) -> bool {
         if let Some(id) = self.queue.get(pos).copied() {
-            self.queue_pos = pos;
-            return self.play_id(id);
+            let ok = self.play_id(id);
+            if ok {
+                self.queue_pos = pos;
+            }
+            return ok;
         }
         false
     }
 
     fn next_track(&mut self, auto: bool) {
-        if !auto {
-            if let Some(id) = self.up_next.take() {
-                self.play_id(id);
-                return;
-            }
-        }
         if self.online_current.is_some() {
             if auto && self.repeat_one {
                 if let Some(cur) = self.online_current.clone() {
@@ -1906,7 +2038,11 @@ impl MainWindow {
         if len == 0 {
             return;
         }
-        let pos = self.queue_pos.min(len - 1);
+        let pos = self
+            .current_track()
+            .and_then(|t| self.queue.iter().position(|&qid| qid == t.id))
+            .unwrap_or_else(|| self.queue_pos.min(len - 1));
+        self.queue_pos = pos;
         let next = if self.shuffle {
             if self.shuffle_order.len() != len {
                 self.shuffle_order =
@@ -2044,7 +2180,6 @@ impl MainWindow {
         self.current = Some(index);
         self.online_current = None;
         self.online_lyrics_key = None;
-        self.up_next = None;
         self.progress_ms = 0;
         self.context_menu = None;
         self.data.tracks[index].last_played = now_secs();
@@ -2322,6 +2457,7 @@ impl MainWindow {
                 self.desktop_lyrics.set_visible(true);
                 self.update_desktop_lyrics();
             }
+            self.desktop_lyrics.sync_x11_overlay();
             cx.notify();
             return;
         }
@@ -2405,7 +2541,10 @@ impl MainWindow {
         .detach();
     }
 
-    fn toggle_mini(&mut self, window: &mut Window, _cx: &mut Context<Self>) {
+    fn toggle_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dragging_volume = false;
+        self.dragging_progress = false;
+        cx.notify();
         if self.mini_mode {
             self.mini_mode = false;
             if let Some(geometry) = self.normal_geometry.take() {
@@ -2589,10 +2728,11 @@ impl MainWindow {
         self.show_toast(format!("播放速度 {next}x").into());
     }
 
-    fn create_playlist_named(&mut self, name: &str, cx: &mut Context<Self>) {
+    fn create_playlist_named(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         let name = name.trim().to_string();
         if name.is_empty() {
             self.show_toast("歌单名称不能为空".into());
+            self.playlist_input.read(cx).handle().focus(window, cx);
             cx.notify();
             return;
         }
@@ -2612,6 +2752,8 @@ impl MainWindow {
                     self.data_rev += 1;
                     self.new_playlist_open = false;
                     self.nav = Nav::Playlist(id);
+                    self.playlist_input.update(cx, |input, cx| input.set_text("", window, cx));
+                    self.focus_handle.focus(window, cx);
                     self.show_toast(format!("已创建歌单「{name}」").into());
                 }
                 Err(err) => self.show_toast(format!("创建歌单失败：{err}").into()),
@@ -2635,12 +2777,14 @@ impl MainWindow {
             self.data_rev += 1;
             self.new_playlist_open = false;
             self.nav = Nav::Playlist(id);
+            self.playlist_input.update(cx, |input, cx| input.set_text("", window, cx));
+            self.focus_handle.focus(window, cx);
             self.show_toast(format!("已创建歌单「{name}」（演示数据）").into());
         }
         cx.notify();
     }
 
-    fn open_tag_editor(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn open_tag_editor(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some(track) = self.data.tracks.get(index) else {
             return;
         };
@@ -2667,6 +2811,7 @@ impl MainWindow {
         let album_input = cx.new(|cx| {
             TextInput::new("专辑", &album, cx, |_, _, _| {}, |_, _, _| {})
         });
+        let title_handle = title_input.read(cx).handle();
         self.tag_modal = Some(TagEditState {
             id,
             album_artist,
@@ -2676,6 +2821,7 @@ impl MainWindow {
             artist: artist_input,
             album: album_input,
         });
+        title_handle.focus(window, cx);
     }
 
         fn queue_reorder(&mut self, from: usize, to: usize) {
@@ -2702,16 +2848,45 @@ impl MainWindow {
     }
 
     fn queue_remove(&mut self, pos: usize) {
-        if pos >= self.queue.len() {
-            return;
-        }
-        self.queue.remove(pos);
-        if pos < self.queue_pos {
-            self.queue_pos = self.queue_pos.saturating_sub(1);
-        } else if pos == self.queue_pos {
-            self.queue_pos = self.queue_pos.min(self.queue.len().saturating_sub(1));
+        match queue_remove_item(&mut self.queue, &mut self.queue_pos, pos, self.playing) {
+            QueueRemoveEffect::Keep => {}
+            QueueRemoveEffect::Play(p) => {
+                self.play_queue_pos(p);
+            }
+            QueueRemoveEffect::Stop => {
+                if let Some(core) = &self.core {
+                    core.stop();
+                }
+                self.playing = false;
+                self.progress_ms = 0;
+                self.current = None;
+                self.push_media_update();
+            }
         }
         self.rebuild_shuffle_order();
+    }
+
+    fn queue_play_next(&mut self, track_id: i64) -> bool {
+        let current_id = self.current_track().map(|t| t.id);
+        let Some(insert_at) =
+            queue_play_next(&mut self.queue, &mut self.queue_pos, current_id, track_id)
+        else {
+            return false;
+        };
+        self.rebuild_shuffle_order();
+        if self.shuffle && !self.shuffle_order.is_empty() {
+            if let Some(existing) = self.shuffle_order.iter().position(|&i| i == insert_at) {
+                self.shuffle_order.remove(existing);
+            }
+            let cur = self
+                .shuffle_order
+                .iter()
+                .position(|&i| i == self.queue_pos)
+                .unwrap_or(0);
+            let after_cur = (cur + 1).min(self.shuffle_order.len());
+            self.shuffle_order.insert(after_cur, insert_at);
+        }
+        true
     }
 
     fn batch_like(&mut self, liked: bool) {
@@ -2956,7 +3131,7 @@ impl MainWindow {
         self.show_toast("主题已切换".into());
         cx.notify();
     }
-    fn on_close_overlay(&mut self, _: &CloseOverlay, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_close_overlay(&mut self, _: &CloseOverlay, window: &mut Window, cx: &mut Context<Self>) {
         self.import_modal = false;
         self.tag_modal = None;
         self.delete_confirm = None;
@@ -2967,7 +3142,10 @@ impl MainWindow {
         self.skin_picker_open = false;
         self.quick_search_open = false;
         self.new_playlist_open = false;
+        self.dragging_progress = false;
+        self.dragging_volume = false;
         self.clear_online_qr();
+        self.focus_handle.focus(window, cx);
         cx.notify();
     }
     fn on_quit(&mut self, _: &QuitApp, _window: &mut Window, cx: &mut Context<Self>) {
@@ -3350,6 +3528,36 @@ impl MainWindow {
         cx.notify();
     }
 
+    fn submit_quick_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let q = self.quick_search_query.trim().to_lowercase();
+        let found = self.data.tracks.iter().position(|track| {
+            !track.missing
+                && (q.is_empty()
+                    || track.title.to_lowercase().contains(&q)
+                    || track.artist.to_lowercase().contains(&q)
+                    || track.album.to_lowercase().contains(&q))
+        });
+        if let Some(index) = found {
+            self.play_index(index);
+            self.quick_search_open = false;
+            self.focus_handle.focus(window, cx);
+        } else if !q.is_empty() {
+            let query = self.quick_search_query.trim().to_string();
+            self.quick_search_open = false;
+            self.nav = Nav::Online;
+            self.online_section = OnlineSection::Search;
+            self.online_query = query.clone();
+            self.online_search.update(cx, |input, cx| {
+                input.set_text(&query, window, cx);
+            });
+            self.run_online_search();
+            self.online_search.read(cx).handle().focus(window, cx);
+        } else {
+            self.quick_search.read(cx).handle().focus(window, cx);
+        }
+        cx.notify();
+    }
+
     fn open_settings_page(&mut self, cx: &mut Context<Self>) {
         self.nav = Nav::Settings;
         if let Some(core) = &self.core {
@@ -3373,7 +3581,7 @@ impl MainWindow {
                 .pt(px(8.0))
                 .pb(px(24.0))
                 .child(logo)
-                .child(
+                .child(with_window_drag(
                     div()
                         .flex_1()
                         .min_w(px(0.0))
@@ -3393,7 +3601,7 @@ impl MainWindow {
                                 .text_color(t.text_muted)
                                 .child("HI-FI PLAYER"),
                         ),
-                )
+                ))
                 .child(
                     div()
                         .id("nav-collapse")
@@ -3602,6 +3810,7 @@ impl MainWindow {
                                 .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.new_playlist_open = true;
+                                    this.playlist_input.update(cx, |input, cx| input.set_text("", window, cx));
                                     this.playlist_input.read(cx).handle().focus(window, cx);
                                     cx.notify();
                                 }))
@@ -3643,6 +3852,7 @@ impl MainWindow {
                         .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.new_playlist_open = true;
+                            this.playlist_input.update(cx, |input, cx| input.set_text("", window, cx));
                             this.playlist_input.read(cx).handle().focus(window, cx);
                             cx.notify();
                         }))
@@ -3817,8 +4027,9 @@ impl MainWindow {
                     .flex()
                     .items_end()
                     .justify_between()
-                    .child(
+                    .child(with_window_drag(
                         div()
+                            .flex_1()
                             .flex()
                             .flex_col()
                             .gap(px(6.0))
@@ -3851,7 +4062,7 @@ impl MainWindow {
                                             .child(subtitle),
                                     ),
                             ),
-                    )
+                    ))
                     .child(
                         div()
                             .id("lib-import")
@@ -4347,7 +4558,10 @@ impl MainWindow {
                                 this.context_menu = if this.context_menu == Some(track_id) {
                                     None
                                 } else {
-                                    this.context_menu_pos = e.position();
+                                    // Open to the lower-left of `⋯` so the menu never covers the
+                                    // trigger button or the adjacent like button.
+                                    this.context_menu_pos =
+                                        point(e.position().x - px(184.0), e.position().y + px(10.0));
                                     Some(track_id)
                                 };
                                 this.sleep_menu_open = false;
@@ -5515,6 +5729,12 @@ impl MainWindow {
                     .flex()
                     .items_center()
                     .justify_center()
+                    .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                        this.clear_online_qr();
+                        this.focus_handle.focus(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
                     .child(
                         ui::modal_card(t, 340.0, "网易云扫码登录".into())
                             .child(
@@ -5548,8 +5768,9 @@ impl MainWindow {
                                     .justify_end()
                                     .child(
                                         ui::button("qr-close", "关闭", t, ui::ButtonKind::Ghost)
-                                            .on_click(cx.listener(|this, _, _, cx| {
+                                            .on_click(cx.listener(|this, _, window, cx| {
                                                 this.clear_online_qr();
+                                                this.focus_handle.focus(window, cx);
                                                 cx.notify();
                                             })),
                                     ),
@@ -6695,11 +6916,22 @@ impl MainWindow {
                                                     )
                                                     .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                                                         if this.dragging_progress {
-                                                            this.seek_from_x(event.position.x.as_f32());
+                                                            if event.pressed_button != Some(MouseButton::Left) {
+                                                                this.dragging_progress = false;
+                                                            } else {
+                                                                this.seek_from_x(event.position.x.as_f32());
+                                                            }
                                                             cx.notify();
                                                         }
                                                     }))
                                                     .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.dragging_progress = false;
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .on_mouse_up_out(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
                                                             this.dragging_progress = false;
@@ -6779,10 +7011,13 @@ impl MainWindow {
                                     .text_color(if self.vol_popover_open { t.accent } else { t.text_secondary })
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.shade_hover()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.vol_popover_open = !this.vol_popover_open;
                                         this.sleep_menu_open = false;
                                         this.queue_open = false;
+                                        this.dragging_volume = false;
+                                        this.dragging_progress = false;
+                                        this.focus_handle.focus(window, cx);
                                         cx.notify();
                                     }))
                                     .child(icon_svg(vol_icon, 15.0, if self.vol_popover_open { t.accent } else { t.text_secondary })),
@@ -6799,10 +7034,13 @@ impl MainWindow {
                                     .text_color(if self.sleep_menu_open || self.sleep_deadline.is_some() { t.accent } else { t.text_secondary })
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.shade_hover()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.sleep_menu_open = !this.sleep_menu_open;
                                         this.vol_popover_open = false;
                                         this.queue_open = false;
+                                        this.dragging_volume = false;
+                                        this.dragging_progress = false;
+                                        this.focus_handle.focus(window, cx);
                                         cx.notify();
                                     }))
                                     .child(icon_svg("timer", 15.0, if self.sleep_menu_open || self.sleep_deadline.is_some() { t.accent } else { t.text_secondary })),
@@ -6837,10 +7075,13 @@ impl MainWindow {
                                     .text_color(if self.queue_open { t.accent } else { t.text_secondary })
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.shade_hover()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.queue_open = !this.queue_open;
                                         this.vol_popover_open = false;
                                         this.sleep_menu_open = false;
+                                        this.dragging_volume = false;
+                                        this.dragging_progress = false;
+                                        this.focus_handle.focus(window, cx);
                                         cx.notify();
                                     }))
                                     .child(icon_svg("list-music", 16.0, if self.queue_open { t.accent } else { t.text_secondary }))
@@ -6955,6 +7196,12 @@ impl MainWindow {
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                this.skin_picker_open = false;
+                this.focus_handle.focus(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .child(
                 div()
                     .w(px(660.0))
@@ -6964,6 +7211,7 @@ impl MainWindow {
                     .border_1()
                     .border_color(t.border)
                     .shadow_lg()
+                    .occlude()
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
@@ -6994,8 +7242,9 @@ impl MainWindow {
                                     .text_color(t.text_muted)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.skin_picker_open = false;
+                                        this.focus_handle.focus(window, cx);
                                         cx.notify();
                                     }))
                                     .child(icon_svg("x", 15.0, t.text_muted)),
@@ -7223,9 +7472,10 @@ impl MainWindow {
                         .gap(px(10.0))
                         .cursor_pointer()
                         .hover(|s| s.bg(t.shade_hover()))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, _, window, cx| {
                             this.play_index(index);
                             this.quick_search_open = false;
+                            this.focus_handle.focus(window, cx);
                             cx.notify();
                         }))
                         .child(div().text_color(t.accent).child(icon_svg("music-4", 15.0, t.accent)))
@@ -7254,6 +7504,12 @@ impl MainWindow {
             .flex_col()
             .items_center()
             .pt(px(84.0))
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                this.quick_search_open = false;
+                this.focus_handle.focus(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .child(
                 div()
                     .w(px(580.0))
@@ -7263,6 +7519,7 @@ impl MainWindow {
                     .border_color(t.border)
                     .shadow_lg()
                     .overflow_hidden()
+                    .occlude()
                     .flex()
                     .flex_col()
                     .child(
@@ -7287,8 +7544,9 @@ impl MainWindow {
                                     .text_color(t.text_muted)
                                     .cursor_pointer()
                                     .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.quick_search_open = false;
+                                        this.focus_handle.focus(window, cx);
                                         cx.notify();
                                     }))
                                     .child(icon_svg("x", 14.0, t.text_muted)),
@@ -7314,7 +7572,7 @@ impl MainWindow {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_size(px(11.0)).text_color(t.text_muted).child("点击结果直接播放 · Esc 关闭"))
+                            .child(div().text_size(px(11.0)).text_color(t.text_muted).child("点击或 Enter 播放首个结果 · Esc 关闭"))
                             .child(
                                 div()
                                     .id("qs-online")
@@ -7333,6 +7591,7 @@ impl MainWindow {
                                         let q = this.quick_search_query.trim().to_string();
                                         this.quick_search_open = false;
                                         this.nav = Nav::Online;
+                                        this.online_bootstrapped = true;
                                         this.online_section = OnlineSection::Search;
                                         if !q.is_empty() {
                                             this.online_query = q.clone();
@@ -7341,6 +7600,7 @@ impl MainWindow {
                                             });
                                             this.run_online_search();
                                         }
+                                        this.online_search.read(cx).handle().focus(window, cx);
                                         cx.notify();
                                     }))
                                     .child(icon_svg("cloud", 13.0, t.accent_strong()))
@@ -7364,6 +7624,13 @@ impl MainWindow {
             .flex()
             .items_center()
             .justify_center()
+            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                this.new_playlist_open = false;
+                this.playlist_input.update(cx, |input, cx| input.set_text("", window, cx));
+                this.focus_handle.focus(window, cx);
+                cx.stop_propagation();
+                cx.notify();
+            }))
             .child(
                 div()
                     .w(px(380.0))
@@ -7373,6 +7640,7 @@ impl MainWindow {
                     .border_1()
                     .border_color(t.border)
                     .shadow_lg()
+                    .occlude()
                     .flex()
                     .flex_col()
                     .gap(px(16.0))
@@ -7396,19 +7664,118 @@ impl MainWindow {
                             .gap_2()
                             .child(
                                 ui::button("np-cancel", "取消", t, ui::ButtonKind::Ghost)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         this.new_playlist_open = false;
+                                        this.playlist_input.update(cx, |input, cx| input.set_text("", window, cx));
+                                        this.focus_handle.focus(window, cx);
                                         cx.notify();
                                     })),
                             )
                             .child(
                                 ui::button("np-create", "创建", t, ui::ButtonKind::Primary)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                    .on_click(cx.listener(|this, _, window, cx| {
                                         let name = this.playlist_input.read(cx).text().to_string();
-                                        this.create_playlist_named(&name, cx);
+                                        this.create_playlist_named(&name, window, cx);
                                     })),
                             ),
                     ),
+            )
+            .into_any_element()
+    }
+
+    fn render_queue_row(
+        &self,
+        pos: usize,
+        id: i64,
+        title: SharedString,
+        duration: String,
+        current_id: Option<i64>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let drag_title = title.clone();
+        div()
+            .id(SharedString::from(format!("q-row-{pos}")))
+            .on_drop(cx.listener(move |this, from: &usize, _, cx| {
+                this.queue_reorder(*from, pos);
+                cx.notify();
+            }))
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .h(px(34.0))
+            .px(px(4.0))
+            .rounded(t.r_sm())
+            .text_size(px(12.0))
+            .text_color(if current_id == Some(id) { t.accent } else { t.text_secondary })
+            .child(
+                div()
+                    .id(SharedString::from(format!("q-drag-{pos}")))
+                    .w(px(20.0))
+                    .h_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor(gpui::CursorStyle::OpenHand)
+                    .text_color(t.text_muted)
+                    .on_drag(pos, move |_, _, _, cx| {
+                        cx.new(|_| QueueDragGhost {
+                            title: drag_title.clone(),
+                        })
+                    })
+                    .child("⋮⋮"),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("q-play-{pos}")))
+                    .flex_1()
+                    .overflow_hidden()
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.play_queue_pos(pos);
+                        cx.notify();
+                    }))
+                    .child(title),
+            )
+            .child(
+                ui::icon_button(SharedString::from(format!("q-up-{pos}")), "↑", t, false, 20.0, 10.0)
+                    .occlude()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.queue_move(pos, -1);
+                        this.focus_handle.focus(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                ui::icon_button(SharedString::from(format!("q-down-{pos}")), "↓", t, false, 20.0, 10.0)
+                    .occlude()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.queue_move(pos, 1);
+                        this.focus_handle.focus(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                ui::icon_button(SharedString::from(format!("q-del-{pos}")), "✕", t, false, 20.0, 10.0)
+                    .occlude()
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.queue_remove(pos);
+                        this.focus_handle.focus(window, cx);
+                        cx.stop_propagation();
+                        cx.notify();
+                    })),
+            )
+            .child(
+                div()
+                    .w(px(38.0))
+                    .flex_shrink_0()
+                    .text_align(gpui::TextAlign::Right)
+                    .child(duration),
             )
             .into_any_element()
     }
@@ -7429,15 +7796,20 @@ impl MainWindow {
                         .absolute()
                         .top_0()
                         .left_0()
-                        .size_full()
+                        .right_0()
+                        .bottom(px(84.0))
                         .bg(rgba(0x00000001))
                         .occlude()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
+                            cx.listener(|this, _, window, cx| {
                                 this.vol_popover_open = false;
                                 this.sleep_menu_open = false;
                                 this.queue_open = false;
+                                this.dragging_volume = false;
+                                this.dragging_progress = false;
+                                this.focus_handle.focus(window, cx);
+                                cx.stop_propagation();
                                 cx.notify();
                             }),
                         ),
@@ -7550,11 +7922,22 @@ impl MainWindow {
                                                 )
                                                 .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                                                     if this.dragging_volume {
-                                                        this.volume_from_x(event.position.x.as_f32());
+                                                        if event.pressed_button != Some(MouseButton::Left) {
+                                                            this.dragging_volume = false;
+                                                        } else {
+                                                            this.volume_from_x(event.position.x.as_f32());
+                                                        }
                                                         cx.notify();
                                                     }
                                                 }))
                                                 .on_mouse_up(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.dragging_volume = false;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .on_mouse_up_out(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
                                                         this.dragging_volume = false;
@@ -7582,90 +7965,64 @@ impl MainWindow {
                                 .p(px(12.0))
                                 .gap_2()
                                 .child(div().text_size(px(13.0)).text_color(t.text).child("睡眠定时"))
-                                .child(ui::button("sleep-15", "15 分钟", t, ui::ButtonKind::Ghost).on_click(cx.listener(|this, _, _, cx| { this.set_sleep(15); cx.notify(); })))
-                                .child(ui::button("sleep-30", "30 分钟", t, ui::ButtonKind::Ghost).on_click(cx.listener(|this, _, _, cx| { this.set_sleep(30); cx.notify(); })))
-                                .child(ui::button("sleep-60", "60 分钟", t, ui::ButtonKind::Ghost).on_click(cx.listener(|this, _, _, cx| { this.set_sleep(60); cx.notify(); })))
-                                .child(ui::button("sleep-off", "取消定时", t, ui::ButtonKind::Secondary).on_click(cx.listener(|this, _, _, cx| { this.set_sleep(0); cx.notify(); }))),
+                                .child(ui::button("sleep-15", "15 分钟", t, ui::ButtonKind::Ghost).on_click(cx.listener(|this, _, window, cx| { this.set_sleep(15); this.focus_handle.focus(window, cx); cx.notify(); })))
+                                .child(ui::button("sleep-30", "30 分钟", t, ui::ButtonKind::Ghost).on_click(cx.listener(|this, _, window, cx| { this.set_sleep(30); this.focus_handle.focus(window, cx); cx.notify(); })))
+                                .child(ui::button("sleep-60", "60 分钟", t, ui::ButtonKind::Ghost).on_click(cx.listener(|this, _, window, cx| { this.set_sleep(60); this.focus_handle.focus(window, cx); cx.notify(); })))
+                                .child(ui::button("sleep-off", "取消定时", t, ui::ButtonKind::Secondary).on_click(cx.listener(|this, _, window, cx| { this.set_sleep(0); this.focus_handle.focus(window, cx); cx.notify(); }))),
                         ),
                 )
                 .priority(61),
             );
         }
         if self.queue_open {
-            let mut queue_rows: Vec<AnyElement> = Vec::new();
-            let current_id = self.current_track().map(|track| track.id);
-            for (pos, id) in self.queue.iter().copied().enumerate().take(60) {
-                let Some(track) = self.data.tracks.iter().find(|track| track.id == id) else {
-                    continue;
-                };
-                let title = track.title.clone();
-                let drag_title = title.clone();
-                let duration = track.duration_text();
-                let row_id = format!("q-row-{pos}");
-                queue_rows.push(
-                    div()
-                        .id(SharedString::from(row_id))
-                        .on_drag(pos, move |_, _, _, cx| {
-                            cx.new(|_| QueueDragGhost {
-                                title: drag_title.clone(),
-                            })
-                        })
-                        .on_drop(cx.listener(move |this, from: &usize, _, cx| {
-                            this.queue_reorder(*from, pos);
-                            cx.notify();
-                        }))
+            let items: Vec<(i64, SharedString, String)> = self
+                .queue
+                .iter()
+                .copied()
+                .map(|id| {
+                    self.data
+                        .tracks
+                        .iter()
+                        .find(|track| track.id == id)
+                        .map(|track| (id, track.title.clone(), track.duration_text()))
+                        .unwrap_or((id, SharedString::from("未知曲目"), "--:--".to_string()))
+                })
+                .collect();
+            let count = items.len();
+            let list_h = (count.clamp(1, 10) as f32 * 34.0).max(40.0);
+            let queue_body: AnyElement = if count == 0 {
+                div()
+                    .h(px(60.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .text_color(t.text_muted)
+                    .child("播放队列暂无曲目")
+                    .into_any_element()
+            } else {
+                div()
+                    .w_full()
+                    .h(px(list_h))
+                    .child(
+                        uniform_list(
+                            "queue-list",
+                            count,
+                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                                let current_id = this.current_track().map(|track| track.id);
+                                range
+                                    .map(|pos| {
+                                        let (id, title, duration) = items[pos].clone();
+                                        this.render_queue_row(pos, id, title, duration, current_id, cx)
+                                    })
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
                         .w_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .h(px(30.0))
-                        .px(px(4.0))
-                        .rounded(t.r_sm())
-                        .text_size(px(12.0))
-                        .text_color(if current_id == Some(id) { t.accent } else { t.text_secondary })
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("q-play-{pos}")))
-                                .flex_1()
-                                .overflow_hidden()
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.play_id(id);
-                                    cx.notify();
-                                }))
-                                .child(title),
-                        )
-                        .child(
-                            ui::icon_button(SharedString::from(format!("q-up-{pos}")), "↑", t, false, 20.0, 10.0)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.queue_move(pos, -1);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            ui::icon_button(SharedString::from(format!("q-down-{pos}")), "↓", t, false, 20.0, 10.0)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.queue_move(pos, 1);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            ui::icon_button(SharedString::from(format!("q-del-{pos}")), "✕", t, false, 20.0, 10.0)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.queue_remove(pos);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            div()
-                                .w(px(38.0))
-                                .text_align(gpui::TextAlign::Right)
-                                .child(duration),
-                        )
-                        .into_any_element(),
-                );
-            }
+                        .h_full(),
+                    )
+                    .into_any_element()
+            };
             root = root.child(
                 deferred(
                     div()
@@ -7697,23 +8054,15 @@ impl MainWindow {
                                                 .text_size(px(14.0))
                                                 .text_color(t.text_muted)
                                                 .cursor_pointer()
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     this.queue_open = false;
+                                                    this.focus_handle.focus(window, cx);
                                                     cx.notify();
                                                 }))
                                                 .child("✕"),
                                         ),
                                 )
-                                .child(
-                                    div()
-                                        .id("queue-scroll")
-                                        .max_h(px(340.0))
-                                        .overflow_y_scroll()
-                                        .flex()
-                                        .flex_col()
-                                        .gap_2()
-                                        .children(queue_rows),
-                                ),
+                                .child(queue_body),
                         ),
                 )
                 .priority(60),
@@ -7733,6 +8082,12 @@ impl MainWindow {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            this.delete_confirm = None;
+                            this.focus_handle.focus(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
                         .child(
                             ui::modal_card(t, 420.0, "删除曲目".into())
                                 .child(
@@ -7754,15 +8109,17 @@ impl MainWindow {
                                         .gap_2()
                                         .child(
                                             ui::button("del-cancel", "取消", t, ui::ButtonKind::Ghost)
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     this.delete_confirm = None;
+                                                    this.focus_handle.focus(window, cx);
                                                     cx.notify();
                                                 })),
                                         )
                                         .child(
                                             ui::button("del-confirm", "删除", t, ui::ButtonKind::Secondary)
-                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                .on_click(cx.listener(move |this, _, window, cx| {
                                                     this.delete_confirm = None;
+                                                    this.focus_handle.focus(window, cx);
                                                     if let Some(core) = &this.core {
                                                         core.delete_tracks_async(ids.clone());
                                                     } else {
@@ -7849,7 +8206,7 @@ impl MainWindow {
                 .gap_2()
                 .child(
                     ui::button("upd-later", "稍后", t, ui::ButtonKind::Ghost).on_click(
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(|this, _, window, cx| {
                             if this.update_downloading {
                                 if let Some(core) = &this.core {
                                     core.cancel_update_download();
@@ -7858,6 +8215,7 @@ impl MainWindow {
                             }
                             this.update_info = None;
                             this.update_error = None;
+                            this.focus_handle.focus(window, cx);
                             cx.notify();
                         }),
                     ),
@@ -7903,11 +8261,12 @@ impl MainWindow {
             } else {
                 actions = actions.child(
                     ui::button("upd-open", "打开下载页", t, ui::ButtonKind::Secondary).on_click(
-                        cx.listener(move |this, _, _, cx| {
+                        cx.listener(move |this, _, window, cx| {
                             if !url.is_empty() {
                                 let _ = rgmusic_platform::opener::open_url(&url);
                             }
                             this.update_info = None;
+                            this.focus_handle.focus(window, cx);
                             cx.notify();
                         }),
                     ),
@@ -7925,6 +8284,19 @@ impl MainWindow {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            if this.update_downloading {
+                                if let Some(core) = &this.core {
+                                    core.cancel_update_download();
+                                }
+                                this.update_downloading = false;
+                            }
+                            this.update_info = None;
+                            this.update_error = None;
+                            this.focus_handle.focus(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
                         .child(card.child(actions)),
                 )
                 .priority(82),
@@ -7943,6 +8315,12 @@ impl MainWindow {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            this.import_modal = false;
+                            this.focus_handle.focus(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
                         .child(
                             ui::modal_card(t, 420.0, "导入".into())
                                 .child(
@@ -7966,28 +8344,31 @@ impl MainWindow {
                                         .gap_2()
                                         .child(
                                             ui::button("modal-close", "关闭", t, ui::ButtonKind::Ghost)
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     this.import_modal = false;
+                                                    this.focus_handle.focus(window, cx);
                                                     cx.notify();
                                                 })),
                                         )
                                         .child(
                                             ui::button("modal-rescan", "重新扫描", t, ui::ButtonKind::Secondary)
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     if let Some(core) = &this.core {
                                                         core.rescan();
                                                         this.scan = Some(ScanState { done: 0, total: 0, active: true });
                                                         this.show_toast("已开始重新扫描".into());
                                                     }
                                                     this.import_modal = false;
+                                                    this.focus_handle.focus(window, cx);
                                                     cx.notify();
                                                 })),
                                         )
                                         .child(
                                             ui::button("modal-pick", "选择文件夹", t, ui::ButtonKind::Primary)
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     this.open_folder_picker();
                                                     this.import_modal = false;
+                                                    this.focus_handle.focus(window, cx);
                                                     cx.notify();
                                                 })),
                                         ),
@@ -8010,6 +8391,12 @@ impl MainWindow {
                         .flex()
                         .items_center()
                         .justify_center()
+                        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
+                            this.tag_modal = None;
+                            this.focus_handle.focus(window, cx);
+                            cx.stop_propagation();
+                            cx.notify();
+                        }))
                         .child(
                             ui::modal_card(t, 420.0, "编辑标签".into())
                                 .child(
@@ -8043,14 +8430,15 @@ impl MainWindow {
                                         .gap_2()
                                         .child(
                                             ui::button("tag-cancel", "关闭", t, ui::ButtonKind::Ghost)
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     this.tag_modal = None;
+                                                    this.focus_handle.focus(window, cx);
                                                     cx.notify();
                                                 })),
                                         )
                                         .child(
                                             ui::button("tag-save", "保存标签", t, ui::ButtonKind::Primary)
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                .on_click(cx.listener(|this, _, window, cx| {
                                                     let Some(tag) = &this.tag_modal else {
                                                         return;
                                                     };
@@ -8075,6 +8463,7 @@ impl MainWindow {
                                                         core.update_tags_async(req);
                                                     }
                                                     this.tag_modal = None;
+                                                    this.focus_handle.focus(window, cx);
                                                     this.show_toast("正在写入标签…".into());
                                                     cx.notify();
                                                 })),
@@ -8123,12 +8512,11 @@ impl MainWindow {
                     .child(
                         ui::menu_item("cm-next", "下一首播放", t, false)
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.up_next = Some(track_id);
-                                if !this.queue.contains(&track_id) {
-                                    let at = (this.queue_pos + 1).min(this.queue.len());
-                                    this.queue.insert(at, track_id);
+                                if this.queue_play_next(track_id) {
+                                    this.show_toast("将在当前曲目后优先播放".into());
+                                } else {
+                                    this.show_toast("当前正在播放该曲目".into());
                                 }
-                                this.show_toast("已设为下一首播放".into());
                                 this.context_menu = None;
                                 cx.notify();
                             })),
@@ -8139,6 +8527,7 @@ impl MainWindow {
                                 if !this.queue.contains(&track_id) {
                                     this.queue.push(track_id);
                                 }
+                                this.rebuild_shuffle_order();
                                 this.show_toast("已加入播放队列".into());
                                 this.context_menu = None;
                                 cx.notify();
@@ -8155,8 +8544,8 @@ impl MainWindow {
                     )
                     .child(
                         ui::menu_item("cm-tags", "编辑标签", t, false)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.open_tag_editor(track_index, cx);
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_tag_editor(track_index, window, cx);
                                 this.context_menu = None;
                                 cx.notify();
                             })),
@@ -8177,15 +8566,22 @@ impl MainWindow {
                             .top_0()
                             .left_0()
                             .size_full()
-                            .occlude()
-                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                            // Intentionally Normal hitbox behavior (no `.occlude()`): the panel itself
+                            // is `.occlude()` and blocks this backdrop's hover. Outside the panel,
+                            // right-clicks fall through to the underlying row after we clear the old
+                            // menu, repositioning directly onto the right-clicked track.
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
                                 this.context_menu = None;
+                                this.focus_handle.focus(window, cx);
                                 cx.stop_propagation();
                                 cx.notify();
                             }))
                             .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
                                 this.context_menu = None;
-                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                            .on_scroll(cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
                                 cx.notify();
                             }))
                             .child(
@@ -8258,7 +8654,7 @@ fn toast_overlay(t: Theme, message: SharedString) -> gpui::Div {
         .right_0()
         .flex()
         .justify_center()
-        .child(ui::toast(t, message).occlude())
+        .child(ui::toast(t, message))
 }
 
 fn icon_svg(name: &str, size: f32, color: gpui::Rgba) -> AnyElement {
@@ -8426,6 +8822,7 @@ impl MainWindow {
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak_slider_guard = cx.weak_entity();
         if self.mini_mode {
             let mut root = div().relative().size_full().child(self.render_mini(window, cx));
             if let Some((message, _)) = &self.toast {
@@ -8460,19 +8857,13 @@ impl Render for MainWindow {
             .child(self.render_visual_fx())
             // Original root shell: h-3 (12px) top drag spacer, then flex-1 row [Sidebar + main].
             // Titlebar and floating PlayerBar are absolute overlays outside layout flow.
-            .child({
-                let drag_area = div()
+            .child(with_window_drag(
+                div()
                     .id("top-drag-spacer")
                     .w_full()
                     .h(px(12.0))
-                    .flex_shrink_0()
-                    .window_control_area(WindowControlArea::Drag);
-                #[cfg(not(windows))]
-                let drag_area = drag_area.on_mouse_down(MouseButton::Left, |_, window, _| {
-                    window.start_window_move();
-                });
-                drag_area
-            })
+                    .flex_shrink_0(),
+            ))
             .child(
                 div()
                     .flex()
@@ -8486,6 +8877,62 @@ impl Render for MainWindow {
             .child(self.render_titlebar(window, cx))
             .child(self.render_player(cx))
             .child(self.render_overlays(cx))
+            // Window-level slider drag tracker & release guard. Registered via a
+            // non-interactive canvas paint closure (no hitbox, never blocks clicks),
+            // independent of child hitbox hover so releasing outside the slider
+            // rectangle or even outside the OS window always ends the drag.
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    move |_, _, window, _| {
+                        window.on_mouse_event({
+                            let weak = weak_slider_guard.clone();
+                            move |event: &gpui::MouseMoveEvent, phase: gpui::DispatchPhase, _window, cx| {
+                                if phase != gpui::DispatchPhase::Bubble {
+                                    return;
+                                }
+                                let _ = weak.update(cx, |this, cx| {
+                                    if event.pressed_button != Some(MouseButton::Left) {
+                                        if this.dragging_progress || this.dragging_volume {
+                                            this.dragging_progress = false;
+                                            this.dragging_volume = false;
+                                            cx.notify();
+                                        }
+                                        return;
+                                    }
+                                    if this.dragging_progress {
+                                        this.seek_from_x(event.position.x.as_f32());
+                                        cx.notify();
+                                    }
+                                    if this.dragging_volume {
+                                        this.volume_from_x(event.position.x.as_f32());
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                        window.on_mouse_event({
+                            let weak = weak_slider_guard.clone();
+                            move |event: &gpui::MouseUpEvent, phase: gpui::DispatchPhase, _window, cx| {
+                                if phase != gpui::DispatchPhase::Bubble || event.button != MouseButton::Left {
+                                    return;
+                                }
+                                let _ = weak.update(cx, |this, cx| {
+                                    if this.dragging_progress || this.dragging_volume {
+                                        this.dragging_progress = false;
+                                        this.dragging_volume = false;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                    },
+                )
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full(),
+            )
             .into_any_element()
     }
 }
@@ -8527,7 +8974,7 @@ fn save_taskbar_prefs(prefs: &TaskbarLyricPrefs) {
 
 #[cfg(test)]
 mod tests {
-    use super::reorder_queue;
+    use super::{queue_play_next, queue_remove_item, reorder_queue, QueueRemoveEffect};
 
     #[test]
     fn reorder_moves_current_track_and_updates_position() {
@@ -8565,5 +9012,55 @@ mod tests {
         reorder_queue(&mut queue, &mut pos, 9, 0);
         assert_eq!(queue, vec![1, 2, 3]);
         assert_eq!(pos, 1);
+    }
+
+    #[test]
+    fn queue_play_next_inserts_after_current_for_natural_and_manual_next() {
+        let mut queue = vec![1, 2, 3, 4];
+        let mut pos = 1; // playing track 2
+        let at = queue_play_next(&mut queue, &mut pos, Some(2), 4);
+        assert_eq!(at, Some(2));
+        assert_eq!(queue, vec![1, 2, 4, 3]);
+        assert_eq!(pos, 1);
+        // Existing target earlier in queue moves instead of duplicating.
+        let at = queue_play_next(&mut queue, &mut pos, Some(2), 1);
+        assert_eq!(at, Some(1));
+        assert_eq!(queue, vec![2, 1, 4, 3]);
+        assert_eq!(pos, 0);
+        // Choosing the currently playing track is a no-op.
+        assert_eq!(queue_play_next(&mut queue, &mut pos, Some(2), 2), None);
+    }
+
+    #[test]
+    fn queue_remove_current_plays_successor_or_stops_when_empty() {
+        let mut queue = vec![10, 20, 30];
+        let mut pos = 1; // playing 20
+        assert_eq!(
+            queue_remove_item(&mut queue, &mut pos, 1, true),
+            QueueRemoveEffect::Play(1)
+        );
+        assert_eq!(queue, vec![10, 30]);
+        assert_eq!(pos, 1);
+        // Removing last current item wraps to the new last item.
+        assert_eq!(
+            queue_remove_item(&mut queue, &mut pos, 1, true),
+            QueueRemoveEffect::Play(0)
+        );
+        assert_eq!(queue, vec![10]);
+        assert_eq!(pos, 0);
+        // Removing the last remaining item stops playback.
+        assert_eq!(
+            queue_remove_item(&mut queue, &mut pos, 0, true),
+            QueueRemoveEffect::Stop
+        );
+        assert_eq!(pos, 0);
+        // Non-current removal before current only shifts position.
+        let mut queue2 = vec![1, 2, 3];
+        let mut pos2 = 2;
+        assert_eq!(
+            queue_remove_item(&mut queue2, &mut pos2, 0, true),
+            QueueRemoveEffect::Keep
+        );
+        assert_eq!(pos2, 1);
     }
 }
