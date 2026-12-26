@@ -152,15 +152,21 @@ pub fn chip(label: impl Into<SharedString>, theme: Theme, active: bool) -> Div {
         .child(label.into())
 }
 
+/// Force alpha=1 on floating card/menu/toast surfaces so underlying text never bleeds through.
+fn opaque(color: gpui::Rgba) -> gpui::Rgba {
+    gpui::Rgba { r: color.r, g: color.g, b: color.b, a: 1.0 }
+}
+
 pub fn card(theme: Theme) -> Div {
+    let elevated = opaque(theme.bg_elevated);
     let bg = match theme.style {
         ThemeStyle::Liquid => linear_gradient(
             135.0,
-            linear_color_stop(theme.bg_elevated, 0.0),
-            linear_color_stop(theme.bg_soft, 1.0),
+            linear_color_stop(elevated, 0.0),
+            linear_color_stop(opaque(theme.bg_soft), 1.0),
         ),
-        ThemeStyle::Skeuo => surface_gradient(theme.bg_elevated, 1.04, 0.96),
-        _ => theme.bg_elevated.into(),
+        ThemeStyle::Skeuo => surface_gradient(elevated, 1.04, 0.96),
+        _ => elevated.into(),
     };
     div()
         .flex()
@@ -186,7 +192,7 @@ pub fn menu_panel(theme: Theme, width: f32) -> Div {
         .flex_col()
         .w(px(width))
         .p(px(6.0))
-        .bg(theme.bg_elevated)
+        .bg(opaque(theme.bg_elevated))
         .border_1()
         .border_color(theme.border_strong)
         .rounded(theme.r_md())
@@ -222,7 +228,7 @@ pub fn toast(theme: Theme, message: SharedString) -> Div {
         .px(px(14.0))
         .py(px(10.0))
         .rounded(theme.r_md())
-        .bg(theme.bg_elevated)
+        .bg(opaque(theme.bg_elevated))
         .border_1()
         .border_color(theme.border)
         .shadow_lg()

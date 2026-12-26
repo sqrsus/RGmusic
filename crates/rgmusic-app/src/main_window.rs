@@ -157,6 +157,7 @@ pub struct MainWindow {
     selected: HashSet<i64>,
     queue_open: bool,
     context_menu: Option<i64>,
+    context_menu_pos: gpui::Point<gpui::Pixels>,
     toast: Option<(SharedString, Instant)>,
     search: Entity<TextInput>,
     focus_handle: FocusHandle,
@@ -506,6 +507,7 @@ impl MainWindow {
             selected: HashSet::new(),
             queue_open: false,
             context_menu: None,
+            context_menu_pos: point(px(0.0), px(0.0)),
             toast: None,
             search,
             focus_handle,
@@ -4166,7 +4168,6 @@ impl MainWindow {
         let playing = is_current && self.playing;
         let row_id = format!("track-{track_index}");
         let track_id = track.id;
-        let menu_open = self.context_menu == Some(track_id);
         let is_selected = self.selected.contains(&track_id);
         let title_color = if is_current { t.accent_strong() } else { t.text };
         let cover_path = (!track.cover.is_empty() && std::path::Path::new(&track.cover).is_file())
@@ -4200,8 +4201,12 @@ impl MainWindow {
                 }
                 cx.notify();
             }))
-            .on_mouse_down(MouseButton::Right, cx.listener(move |this, _, _, cx| {
+            .on_mouse_down(MouseButton::Right, cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
                 this.context_menu = Some(track_id);
+                this.context_menu_pos = e.position;
+                this.sleep_menu_open = false;
+                this.vol_popover_open = false;
+                cx.stop_propagation();
                 cx.notify();
             }))
             .child(
@@ -4314,10 +4319,12 @@ impl MainWindow {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .occlude()
                             .text_color(if track.liked { t.danger } else { t.text_muted })
                             .cursor_pointer()
                             .hover(|s| s.bg(t.shade_hover()))
                             .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
                                 this.toggle_like(track_index);
                                 cx.notify();
                             }))
@@ -4331,94 +4338,25 @@ impl MainWindow {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .occlude()
                             .text_color(t.text_muted)
                             .cursor_pointer()
                             .hover(|s| s.bg(t.shade_hover()))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, e: &gpui::ClickEvent, _, cx| {
+                                cx.stop_propagation();
                                 this.context_menu = if this.context_menu == Some(track_id) {
                                     None
                                 } else {
+                                    this.context_menu_pos = e.position();
                                     Some(track_id)
                                 };
+                                this.sleep_menu_open = false;
+                                this.vol_popover_open = false;
                                 cx.notify();
                             }))
                             .child("⋯"),
                     ),
             )
-            .when(menu_open, |this| {
-                this.child(
-                    deferred(
-                        anchored()
-                            .anchor(Anchor::TopRight)
-                            .snap_to_window_with_margin(px(8.0))
-                            .child(
-                                ui::menu_panel(t, 170.0)
-                                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                                        this.context_menu = None;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        ui::menu_item("cm-play", "播放", t, false)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.play_index(track_index);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        ui::menu_item("cm-next", "下一首播放", t, false)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.up_next = Some(track_id);
-                                                if !this.queue.contains(&track_id) {
-                                                    let at = (this.queue_pos + 1).min(this.queue.len());
-                                                    this.queue.insert(at, track_id);
-                                                }
-                                                this.show_toast("已设为下一首播放".into());
-                                                this.context_menu = None;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        ui::menu_item("cm-queue", "加入队列", t, false)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if !this.queue.contains(&track_id) {
-                                                    this.queue.push(track_id);
-                                                }
-                                                this.show_toast("已加入播放队列".into());
-                                                this.context_menu = None;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(ui::divider(t))
-                                    .child(
-                                        ui::menu_item("cm-like", "喜欢", t, false)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.toggle_like(track_index);
-                                                this.context_menu = None;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(
-                                        ui::menu_item("cm-tags", "编辑标签", t, false)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.open_tag_editor(track_index, cx);
-                                                this.context_menu = None;
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .child(ui::divider(t))
-                                    .child(
-                                        ui::menu_item("cm-delete", "删除曲目（含文件）", t, false)
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.delete_confirm = Some(vec![track_id]);
-                                                this.context_menu = None;
-                                                cx.notify();
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .priority(20),
-                )
-            })
             .into_any_element()
     }
 
@@ -5573,6 +5511,7 @@ impl MainWindow {
                     .left_0()
                     .size_full()
                     .bg(rgba(0x00000066))
+                    .occlude()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -7012,6 +6951,7 @@ impl MainWindow {
             .left_0()
             .size_full()
             .bg(rgba(0x00000066))
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
@@ -7309,6 +7249,7 @@ impl MainWindow {
             .left_0()
             .size_full()
             .bg(rgba(0x00000055))
+            .occlude()
             .flex()
             .flex_col()
             .items_center()
@@ -7419,6 +7360,7 @@ impl MainWindow {
             .left_0()
             .size_full()
             .bg(rgba(0x00000055))
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
@@ -7473,29 +7415,34 @@ impl MainWindow {
 
     fn render_overlays(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let modal_open = self.import_modal
-            || self.tag_modal.is_some()
-            || self.online_qr.is_some()
-            || self.skin_picker_open
-            || self.quick_search_open
-            || self.new_playlist_open;
-        let mut root = if modal_open {
-            div().absolute().top_0().left_0().size_full()
-        } else {
-            div().relative()
-        };
+        let mut root = div().absolute().top_0().left_0().size_full();
         if let Some(qr) = self.render_online_qr_modal(cx) {
             root = root.child(qr);
         }
         if let Some((message, _)) = &self.toast {
+            root = root.child(deferred(toast_overlay(t, message.clone())).priority(70));
+        }
+        if self.vol_popover_open || self.sleep_menu_open || self.queue_open {
             root = root.child(
                 deferred(
-                    anchored()
-                        .anchor(Anchor::BottomCenter)
-                        .snap_to_window_with_margin(px(120.0))
-                        .child(ui::toast(t, message.clone())),
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .bg(rgba(0x00000001))
+                        .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                this.vol_popover_open = false;
+                                this.sleep_menu_open = false;
+                                this.queue_open = false;
+                                cx.notify();
+                            }),
+                        ),
                 )
-                .priority(50),
+                .priority(59),
             );
         }
         if self.vol_popover_open {
@@ -7509,17 +7456,14 @@ impl MainWindow {
                         .w(px(220.0))
                         .p(px(14.0))
                         .rounded(px(14.0))
-                        .bg(t.bar_bg())
+                        .bg(gpui::Rgba { r: t.bar_bg().r, g: t.bar_bg().g, b: t.bar_bg().b, a: 1.0 })
                         .border_1()
                         .border_color(t.border)
                         .shadow_lg()
+                        .occlude()
                         .flex()
                         .flex_col()
                         .gap(px(10.0))
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.vol_popover_open = false;
-                            cx.notify();
-                        }))
                         .child(
                             div()
                                 .flex()
@@ -7631,12 +7575,9 @@ impl MainWindow {
                         .absolute()
                         .bottom(px(88.0))
                         .right(px(110.0))
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.sleep_menu_open = false;
-                            cx.notify();
-                        }))
                         .child(
                             ui::card(t)
+                                .occlude()
                                 .w(px(200.0))
                                 .p(px(12.0))
                                 .gap_2()
@@ -7673,6 +7614,8 @@ impl MainWindow {
                             this.queue_reorder(*from, pos);
                             cx.notify();
                         }))
+                        .w_full()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .gap_1()
@@ -7729,18 +7672,16 @@ impl MainWindow {
                         .absolute()
                         .bottom(px(88.0))
                         .right(px(24.0))
-                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
-                            this.queue_open = false;
-                            cx.notify();
-                        }))
                         .child(
                             ui::card(t)
+                                .occlude()
                                 .w(px(340.0))
                                 .max_h(px(420.0))
                                 .p(px(12.0))
                                 .gap_2()
                                 .child(
                                     div()
+                                        .flex_shrink_0()
                                         .flex()
                                         .items_center()
                                         .justify_between()
@@ -7763,7 +7704,16 @@ impl MainWindow {
                                                 .child("✕"),
                                         ),
                                 )
-                                .children(queue_rows),
+                                .child(
+                                    div()
+                                        .id("queue-scroll")
+                                        .max_h(px(340.0))
+                                        .overflow_y_scroll()
+                                        .flex()
+                                        .flex_col()
+                                        .gap_2()
+                                        .children(queue_rows),
+                                ),
                         ),
                 )
                 .priority(60),
@@ -7779,6 +7729,7 @@ impl MainWindow {
                         .left_0()
                         .size_full()
                         .bg(rgba(0x00000066))
+                        .occlude()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -7815,7 +7766,14 @@ impl MainWindow {
                                                     if let Some(core) = &this.core {
                                                         core.delete_tracks_async(ids.clone());
                                                     } else {
-                                                        this.show_toast("演示模式不会删除文件".into());
+                                                        let before = this.data.tracks.len();
+                                                        this.data.tracks.retain(|tr| !ids.contains(&tr.id));
+                                                        if this.data.tracks.len() != before {
+                                                            this.data_rev += 1;
+                                                            this.show_toast(format!("已从演示列表移除 {} 首（未删除文件）", before - this.data.tracks.len()).into());
+                                                        } else {
+                                                            this.show_toast("演示模式不会删除文件".into());
+                                                        }
                                                     }
                                                     cx.notify();
                                                 })),
@@ -7963,6 +7921,7 @@ impl MainWindow {
                         .left_0()
                         .size_full()
                         .bg(rgba(0x00000066))
+                        .occlude()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -7980,6 +7939,7 @@ impl MainWindow {
                         .left_0()
                         .size_full()
                         .bg(rgba(0x00000066))
+                        .occlude()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -8046,6 +8006,7 @@ impl MainWindow {
                         .left_0()
                         .size_full()
                         .bg(rgba(0x00000066))
+                        .occlude()
                         .flex()
                         .items_center()
                         .justify_center()
@@ -8139,6 +8100,106 @@ impl MainWindow {
                 deferred(self.render_new_playlist_modal(cx)).priority(89),
             );
         }
+        if let Some(track_id) = self.context_menu {
+            if let Some(track_index) = self.data.tracks.iter().position(|tr| tr.id == track_id) {
+                let pos = self.context_menu_pos;
+                let solid_panel = gpui::Rgba {
+                    r: t.bg_elevated.r,
+                    g: t.bg_elevated.g,
+                    b: t.bg_elevated.b,
+                    a: 1.0,
+                };
+                let panel = ui::menu_panel(t, 184.0)
+                    .bg(solid_panel)
+                    .occlude()
+                    .child(
+                        ui::menu_item("cm-play", "播放", t, false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.play_index(track_index);
+                                this.context_menu = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ui::menu_item("cm-next", "下一首播放", t, false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.up_next = Some(track_id);
+                                if !this.queue.contains(&track_id) {
+                                    let at = (this.queue_pos + 1).min(this.queue.len());
+                                    this.queue.insert(at, track_id);
+                                }
+                                this.show_toast("已设为下一首播放".into());
+                                this.context_menu = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ui::menu_item("cm-queue", "加入队列", t, false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !this.queue.contains(&track_id) {
+                                    this.queue.push(track_id);
+                                }
+                                this.show_toast("已加入播放队列".into());
+                                this.context_menu = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(ui::divider(t))
+                    .child(
+                        ui::menu_item("cm-like", "喜欢", t, false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.toggle_like(track_index);
+                                this.context_menu = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        ui::menu_item("cm-tags", "编辑标签", t, false)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open_tag_editor(track_index, cx);
+                                this.context_menu = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(ui::divider(t))
+                    .child(
+                        ui::menu_item("cm-delete", "删除曲目（含文件）", t, true)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.delete_confirm = Some(vec![track_id]);
+                                this.context_menu = None;
+                                cx.notify();
+                            })),
+                    );
+                root = root.child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .occlude()
+                            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                            .on_mouse_down(MouseButton::Right, cx.listener(|this, _, _, cx| {
+                                this.context_menu = None;
+                                cx.stop_propagation();
+                                cx.notify();
+                            }))
+                            .child(
+                                anchored()
+                                    .position(pos)
+                                    .anchor(Anchor::TopLeft)
+                                    .snap_to_window_with_margin(px(8.0))
+                                    .child(panel),
+                            ),
+                    )
+                    .priority(95),
+                );
+            }
+        }
         root.into_any_element()
     }
 }
@@ -8187,6 +8248,17 @@ fn cover_thumb_path(cover: impl AsRef<std::path::Path>) -> std::path::PathBuf {
         }
     }
     p.to_path_buf()
+}
+
+fn toast_overlay(t: Theme, message: SharedString) -> gpui::Div {
+    div()
+        .absolute()
+        .bottom(px(104.0))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(ui::toast(t, message).occlude())
 }
 
 fn icon_svg(name: &str, size: f32, color: gpui::Rgba) -> AnyElement {
@@ -8355,7 +8427,11 @@ impl MainWindow {
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.mini_mode {
-            return self.render_mini(window, cx);
+            let mut root = div().relative().size_full().child(self.render_mini(window, cx));
+            if let Some((message, _)) = &self.toast {
+                root = root.child(deferred(toast_overlay(self.theme, message.clone())).priority(70));
+            }
+            return root.into_any_element();
         }
         let t = self.theme;
         div()
