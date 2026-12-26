@@ -18,40 +18,44 @@ pub async fn get_playlist_entries(
     let conn = core.db.lock();
     Ok(db::get_playlist_entries_meta(&conn, playlist_id))
 }
-pub async fn create_playlist(core: &std::sync::Arc<AppCore>, name: String) -> Result<i64, String> {
-    let name = name.trim().to_string();
-    if name.is_empty() {
-        return Err("播放列表名称不能为空"
-        .into());
+fn validate_playlist_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("播放列表名称不能为空".into());
     }
+    if trimmed.chars().count() > 100 {
+        return Err("播放列表名称过长（最多 100 个字符）".into());
+    }
+    Ok(trimmed)
+}
+
+pub async fn create_playlist(core: &std::sync::Arc<AppCore>, name: String) -> Result<i64, String> {
+    let name = validate_playlist_name(&name)?;
     let conn = core.db.lock();
     db::create_playlist(&conn, &name)
 }
 pub async fn delete_playlist(core: &std::sync::Arc<AppCore>, id: i64) -> Result<(), String> {
     let conn = core.db.lock();
-    db::delete_playlist(&conn, id);
-    Ok(())
+    db::delete_playlist(&conn, id).map_err(|e| e.to_string())
 }
 pub async fn delete_playlists(core: &std::sync::Arc<AppCore>, ids: Vec<i64>) -> Result<(), String> {
     let conn = core.db.lock();
-    db::delete_playlists(&conn, &ids);
-    Ok(())
+    db::delete_playlists(&conn, &ids)
 }
 pub async fn rename_playlist(
     core: &std::sync::Arc<AppCore>,
     id: i64,
     name: String,
 ) -> Result<(), String> {
+    let name = validate_playlist_name(&name)?;
     let conn = core.db.lock();
-    db::rename_playlist(&conn, id, &name);
-    Ok(())
+    db::rename_playlist(&conn, id, &name).map_err(|e| e.to_string())
 }
 
 /// 播放列表手动排序（侧边栏长按拖动）：按 id 序列重写 sort_pos
 pub async fn reorder_playlists(core: &std::sync::Arc<AppCore>, ids: Vec<i64>) -> Result<(), String> {
     let conn = core.db.lock();
-    db::reorder_playlists(&conn, &ids);
-    Ok(())
+    db::reorder_playlists(&conn, &ids)
 }
 pub async fn add_to_playlist(
     core: &std::sync::Arc<AppCore>,
@@ -88,8 +92,8 @@ pub async fn add_tracks_to_playlist(
                 "INSERT OR IGNORE INTO playlist_tracks(playlist_id, track_id, position) VALUES(?1, ?2, ?3)",
                 rusqlite::params![playlist_id, tid, pos],
             )
-            .map(|n| n > 0)
-            .unwrap_or(false);
+            .map_err(|e| e.to_string())?
+            > 0;
         if inserted {
             added += 1;
         }
@@ -287,7 +291,7 @@ pub async fn import_playlist_m3u(
         let tid: Option<i64> = if let Some(&id) = existing_ids.get(&norm) {
             Some(id)
         } else if let Some(t) = parsed_new.get(&norm) {
-            db::upsert_track(&tx, t);
+            db::upsert_track(&tx, t).map_err(|e| e.to_string())?;
             let id = tx
                 .query_row(
                     "SELECT id FROM tracks WHERE path = ?1",

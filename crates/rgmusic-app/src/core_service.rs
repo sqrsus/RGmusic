@@ -21,42 +21,62 @@ use rgmusic_platform::media::MediaMsg;
 use crate::online::{OnlineCard, OnlineSource, OnlineTrack};
 
 const TASK_WORKERS: usize = 8;
+const LONG_TASK_WORKERS: usize = 4;
 
 type BoxTask = Box<dyn FnOnce() + Send + 'static>;
 
-fn task_pool() -> &'static Sender<BoxTask> {
-    static POOL: std::sync::OnceLock<Sender<BoxTask>> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| {
-        let (tx, rx) = async_channel::unbounded::<BoxTask>();
-        for worker in 0..TASK_WORKERS {
-            let rx = rx.clone();
-            let _ = std::thread::Builder::new()
-                .name(format!("rgmusic-task-{worker}"))
-                .spawn(move || {
-                    while let Ok(task) = rx.recv_blocking() {
-                        task();
-                    }
-                });
-        }
-        tx
-    })
+fn make_pool(name_prefix: &str, workers: usize) -> Sender<BoxTask> {
+    // bounded 队列使 try_send 在满队列时返回 Full，从而触发 fallback 分支
+    let (tx, rx) = async_channel::bounded::<BoxTask>(128);
+    for worker in 0..workers {
+        let rx = rx.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("{name_prefix}-{worker}"))
+            .spawn(move || {
+                while let Ok(task) = rx.recv_blocking() {
+                    task();
+                }
+            });
+    }
+    tx
 }
 
-/// Run a short-lived background request on the shared pool instead of
-/// spawning an OS thread per click/request.
-fn spawn_task<F>(task: F)
-where
-    F: FnOnce() + Send + 'static,
-{
-    match task_pool().try_send(Box::new(task)) {
+fn task_pool() -> &'static Sender<BoxTask> {
+    static POOL: std::sync::OnceLock<Sender<BoxTask>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| make_pool("rgmusic-task", TASK_WORKERS))
+}
+
+fn long_task_pool() -> &'static Sender<BoxTask> {
+    static POOL: std::sync::OnceLock<Sender<BoxTask>> = std::sync::OnceLock::new();
+    POOL.get_or_init(|| make_pool("rgmusic-long-task", LONG_TASK_WORKERS))
+}
+
+fn dispatch(pool: &Sender<BoxTask>, task: BoxTask, fallback_name: &str) {
+    match pool.try_send(task) {
         Ok(()) => {}
         Err(async_channel::TrySendError::Full(original))
         | Err(async_channel::TrySendError::Closed(original)) => {
             let _ = std::thread::Builder::new()
-                .name("rgmusic-task-fallback".into())
+                .name(fallback_name.into())
                 .spawn(move || original());
         }
     }
+}
+
+/// 交互式短任务（搜索、点播、歌单查询、设置等）使用独立池，不被长下载占用。
+fn spawn_task<F>(task: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    dispatch(task_pool(), Box::new(task), "rgmusic-task-fallback");
+}
+
+/// 长耗时任务（下载、更新包下载、识曲采集）走独立池，避免阻塞点播与搜索。
+fn spawn_long_task<F>(task: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    dispatch(long_task_pool(), Box::new(task), "rgmusic-long-fallback");
 }
 
 #[derive(Debug, Clone)]
@@ -78,13 +98,22 @@ pub enum CoreSignal {
         source: OnlineSource,
         tracks: Vec<OnlineTrack>,
         total: i64,
+        has_more: bool,
+        page: i64,
+        req_id: u64,
         error: Option<String>,
     },
     OnlineCards {
+        source: OnlineSource,
         title: String,
         cards: Vec<OnlineCard>,
+        req_id: u64,
     },
     OnlinePlayStarted(String),
+    OnlinePlayFailed {
+        key: String,
+        message: String,
+    },
     OnlineLiked {
         key: String,
         liked: bool,
@@ -102,6 +131,7 @@ pub enum CoreSignal {
         payload: rgmusic_core::models::LyricsPayload,
     },
     OnlineDownloadStarted(String),
+    OnlineDownloadFailed(String),
     DownloadList(Vec<OnlineTrack>),
     RecognizeDone {
         tracks: Vec<OnlineTrack>,
@@ -284,6 +314,10 @@ impl CoreService {
             output_device,
         )?;
         engine.set_pitch_preserve(pitch_preserve);
+        let wasapi_exclusive = db::get_setting(&conn, "wasapi_exclusive")
+            .map(|s| s == "true")
+            .unwrap_or(false);
+        engine.set_exclusive_enabled(wasapi_exclusive);
         let engine = Arc::new(engine);
         let host: Arc<dyn Host> = Arc::new(rgmusic_platform::DesktopHost::new());
         let core = AppCore::new(
@@ -293,6 +327,7 @@ impl CoreService {
             events.clone(),
             host,
         );
+        rgmusic_core::library::spawn_folder_watcher(core.clone());
         let event_rx = events.subscribe();
         let (signal_tx, signal_rx) = async_channel::unbounded();
         Ok(Arc::new(Self {
@@ -315,12 +350,24 @@ impl CoreService {
     }
 
     pub fn drain_events(&self) -> Vec<Arc<CoreEvent>> {
-        let guard = self.events.lock();
+        let mut guard = self.events.lock();
         let mut result = Vec::new();
+        let mut disconnected = false;
         if let Some(rx) = guard.as_ref() {
-            while let Ok(event) = rx.try_recv() {
-                result.push(event);
+            loop {
+                match rx.try_recv() {
+                    Ok(event) => result.push(event),
+                    Err(async_channel::TryRecvError::Empty) => break,
+                    Err(async_channel::TryRecvError::Closed) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
             }
+        }
+        if disconnected {
+            // 订阅通道意外关闭时自动重订阅，而不是永久静默丢失事件
+            *guard = Some(self.core.events.subscribe());
         }
         result
     }
@@ -420,6 +467,31 @@ impl CoreService {
     pub fn is_active(&self) -> bool {
         self.core.engine.is_active()
     }
+
+    pub fn play_seq(&self) -> u64 {
+        self.core.engine.play_seq_value()
+    }
+
+    pub fn set_sleep_deadline(&self, epoch_ms: u64) {
+        rgmusic_core::api::playback::sleep_timer_set(&self.core, epoch_ms);
+    }
+
+    /// 预载自然播完后的下一首本地曲目（repeat_one 或播放到队列末尾时不预载）。
+    pub fn set_preload_track(&self, track_id: Option<i64>, queue_index: Option<usize>) {
+        let engine = self.core.engine.clone();
+        let seq = engine.play_seq_value();
+        let info = track_id
+            .and_then(|id| {
+                let conn = self.core.db.lock();
+                db::get_track(&conn, id).map(track_info)
+            })
+            .map(|mut t| {
+                t.preload_index = queue_index;
+                t
+            });
+        let revision = self.request_id.fetch_add(1, Ordering::Relaxed);
+        engine.set_preload(revision, seq, info);
+    }
     pub fn snapshot(&self) -> Option<rgmusic_core::engine::PlayStateSnapshot> {
         self.core.engine.snapshot()
     }
@@ -442,12 +514,15 @@ impl CoreService {
         let ticket = self.core.engine.reserve_seek();
         self.core.engine.seek(ms, ticket)
     }
-    pub fn online_search(&self, source: OnlineSource, keyword: String, offset: i64) {
+    /// 请求在线搜索（page 为 1 起始页码，单页 30 条），返回请求序号供 UI 丢弃乱序旧响应。
+    pub fn online_search(&self, source: OnlineSource, keyword: String, page: i64) -> u64 {
+        let page = page.clamp(1, 10_000);
+        let offset = (page - 1) * 30;
+        let req_id = self.request_id.fetch_add(1, Ordering::SeqCst);
         let core = self.core.clone();
         let tx = self.signal_tx.clone();
         spawn_task(move || {
-            let page = (offset / 30) + 1;
-            let result: Result<(Vec<OnlineTrack>, i64), String> = pollster::block_on(async {
+            let result: Result<(Vec<OnlineTrack>, i64, bool), String> = pollster::block_on(async {
                 match source {
                     OnlineSource::Netease => {
                         let result = rgmusic_core::api::netease_search(
@@ -459,15 +534,25 @@ impl CoreService {
                         let total = result.total;
                         let value = serde_json::to_value(result.songs)
                             .map_err(|e| e.to_string())?;
-                        Ok((crate::online::parse_songs(source, &value), total))
+                        let tracks = crate::online::parse_songs(source, &value);
+                        let has_more = if total > 0 {
+                            total > offset + tracks.len() as i64
+                        } else {
+                            tracks.len() >= 30
+                        };
+                        Ok((tracks, total, has_more))
                     }
                     OnlineSource::Qq => {
                         let value = rgmusic_core::api::qq_search(keyword.clone(), Some(page)).await?;
-                        Ok((crate::online::parse_songs(source, &value), 0))
+                        let tracks = crate::online::parse_songs(source, &value);
+                        let has_more = tracks.len() >= 30;
+                        Ok((tracks, 0, has_more))
                     }
                     OnlineSource::Kugou => {
                         let value = rgmusic_core::api::kugou_search(keyword.clone(), Some(page)).await?;
-                        Ok((crate::online::parse_songs(source, &value), 0))
+                        let tracks = crate::online::parse_songs(source, &value);
+                        let has_more = tracks.len() >= 30;
+                        Ok((tracks, 0, has_more))
                     }
                     OnlineSource::Bilibili => {
                         let value = rgmusic_core::api::bilibili_search(
@@ -477,7 +562,13 @@ impl CoreService {
                         )
                         .await?;
                         let total = value.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
-                        Ok((crate::online::parse_songs(source, &value), total))
+                        let tracks = crate::online::parse_songs(source, &value);
+                        let has_more = if total > 0 {
+                            total > offset + tracks.len() as i64
+                        } else {
+                            tracks.len() >= 20
+                        };
+                        Ok((tracks, total, has_more))
                     }
                     OnlineSource::Navidrome => {
                         let songs = rgmusic_core::api::navidrome_search(
@@ -488,32 +579,37 @@ impl CoreService {
                         )
                         .await?;
                         let value = serde_json::to_value(songs).map_err(|e| e.to_string())?;
-                        Ok((crate::online::parse_songs(source, &value), 0))
+                        Ok((crate::online::parse_songs(source, &value), 0, false))
                     }
                 }
             });
-            match result {
-                Ok((tracks, total)) => {
-                    let _ = tx.send_blocking(CoreSignal::OnlineSearch {
-                        source,
-                        tracks,
-                        total,
-                        error: None,
-                    });
-                }
-                Err(error) => {
-                    let _ = tx.send_blocking(CoreSignal::OnlineSearch {
-                        source,
-                        tracks: Vec::new(),
-                        total: 0,
-                        error: Some(error),
-                    });
-                }
-            }
+            let signal = match result {
+                Ok((tracks, total, has_more)) => CoreSignal::OnlineSearch {
+                    source,
+                    tracks,
+                    total,
+                    has_more,
+                    page,
+                    req_id,
+                    error: None,
+                },
+                Err(error) => CoreSignal::OnlineSearch {
+                    source,
+                    tracks: Vec::new(),
+                    total: 0,
+                    has_more: false,
+                    page,
+                    req_id,
+                    error: Some(error),
+                },
+            };
+            let _ = tx.send_blocking(signal);
         });
+        req_id
     }
 
-    pub fn online_toplists(&self, source: OnlineSource) {
+    pub fn online_toplists(&self, source: OnlineSource) -> u64 {
+        let req_id = self.request_id.fetch_add(1, Ordering::SeqCst);
         let tx = self.signal_tx.clone();
         spawn_task(move || {
             let value: Result<serde_json::Value, String> = pollster::block_on(async {
@@ -528,23 +624,38 @@ impl CoreService {
                 Ok(value) => {
                     let cards = crate::online::parse_cards(&value, &["id", "dissid"]);
                     let _ = tx.send_blocking(CoreSignal::OnlineCards {
+                        source,
                         title: format!("{} · 榜单", source.label()),
                         cards,
+                        req_id,
                     });
                 }
                 Err(error) => {
-                    let _ = tx.send_blocking(CoreSignal::Error(error));
+                    let _ = tx.send_blocking(CoreSignal::OnlineSearch {
+                        source,
+                        tracks: Vec::new(),
+                        total: 0,
+                        has_more: false,
+                        page: 0,
+                        req_id,
+                        error: Some(error),
+                    });
                 }
             }
         });
+        req_id
     }
 
-    pub fn online_playlist(&self, source: OnlineSource, id: String, page: i64) {
+    pub fn online_playlist(&self, source: OnlineSource, id: String, page: i64) -> u64 {
+        let page = page.max(1);
+        let req_id = self.request_id.fetch_add(1, Ordering::SeqCst);
         let core = self.core.clone();
         let tx = self.signal_tx.clone();
         spawn_task(move || {
             let result: Result<serde_json::Value, String> = pollster::block_on(async {
-                let parsed = id.parse::<i64>().unwrap_or(0);
+                let parsed = id
+                    .parse::<i64>()
+                    .map_err(|_| "榜单 ID 格式无效".to_string())?;
                 match source {
                     OnlineSource::Netease => {
                         rgmusic_core::api::netease_toplist_tracks(&core, parsed, Some(page)).await
@@ -558,44 +669,71 @@ impl CoreService {
                     _ => Err("该音源暂不支持榜单曲目".to_string()),
                 }
             });
-            match result {
+            let signal = match result {
                 Ok(value) => {
                     let tracks = crate::online::parse_songs(source, &value);
                     let total = value.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let _ = tx.send_blocking(CoreSignal::OnlineSearch {
+                    let has_more = value
+                        .get("hasMore")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or_else(|| total > 0 && page * 100 < total);
+                    CoreSignal::OnlineSearch {
                         source,
                         tracks,
                         total,
+                        has_more,
+                        page,
+                        req_id,
                         error: None,
-                    });
+                    }
                 }
-                Err(error) => {
-                    let _ = tx.send_blocking(CoreSignal::Error(error));
-                }
-            }
+                Err(error) => CoreSignal::OnlineSearch {
+                    source,
+                    tracks: Vec::new(),
+                    total: 0,
+                    has_more: false,
+                    page,
+                    req_id,
+                    error: Some(error),
+                },
+            };
+            let _ = tx.send_blocking(signal);
         });
+        req_id
     }
 
-    pub fn online_recommend(&self) {
+    pub fn online_recommend(&self) -> u64 {
+        let req_id = self.request_id.fetch_add(1, Ordering::SeqCst);
         let core = self.core.clone();
         let tx = self.signal_tx.clone();
         spawn_task(move || {
             let result = pollster::block_on(rgmusic_core::api::netease_daily_recommend(&core));
-            match result {
+            let signal = match result {
                 Ok(value) => {
                     let tracks = crate::online::parse_songs(OnlineSource::Netease, &value);
-                    let _ = tx.send_blocking(CoreSignal::OnlineSearch {
+                    CoreSignal::OnlineSearch {
                         source: OnlineSource::Netease,
                         tracks,
                         total: 0,
+                        has_more: false,
+                        page: 1,
+                        req_id,
                         error: None,
-                    });
+                    }
                 }
-                Err(error) => {
-                    let _ = tx.send_blocking(CoreSignal::Error(error));
-                }
-            }
+                Err(error) => CoreSignal::OnlineSearch {
+                    source: OnlineSource::Netease,
+                    tracks: Vec::new(),
+                    total: 0,
+                    has_more: false,
+                    page: 1,
+                    req_id,
+                    error: Some(error),
+                },
+            };
+            let _ = tx.send_blocking(signal);
         });
+        req_id
     }
 
     pub fn online_play(&self, track: OnlineTrack) {
@@ -607,11 +745,15 @@ impl CoreService {
             let result = pollster::block_on(async {
                 match track.source {
                     OnlineSource::Netease => {
+                        let nid = track
+                            .id
+                            .parse::<i64>()
+                            .map_err(|_| "网易云歌曲 ID 无效".to_string())?;
                         rgmusic_core::api::netease_play(
                             &core,
                             request_id,
                             rgmusic_core::api::netease::NeteasePlayReq {
-                                id: track.id.parse().unwrap_or(0),
+                                id: nid,
                                 title: track.title.clone(),
                                 artist: track.artist.clone(),
                                 album: track.album.clone(),
@@ -698,7 +840,10 @@ impl CoreService {
                     let _ = tx.send_blocking(CoreSignal::OnlinePlayStarted(key));
                 }
                 Err(error) => {
-                    let _ = tx.send_blocking(CoreSignal::Error(error));
+                    // 用户主动切歌/停止导致的 PLAY_SUPERSEDED 属于正常取消，不弹错误提示
+                    if error != rgmusic_core::engine::SUPERSEDED {
+                        let _ = tx.send_blocking(CoreSignal::OnlinePlayFailed { key, message: error });
+                    }
                 }
             }
         });
@@ -737,7 +882,7 @@ impl CoreService {
         let core = self.core.clone();
         let tx = self.signal_tx.clone();
         let key = track.key();
-        spawn_task(move || {
+        spawn_long_task(move || {
             if matches!(track.source, OnlineSource::Bilibili | OnlineSource::Navidrome) {
                 let _ = tx.send_blocking(CoreSignal::Error(
                     "该音源暂不支持下载".to_string(),
@@ -764,7 +909,7 @@ impl CoreService {
                     let _ = tx.send_blocking(CoreSignal::OnlineDownloadStarted(key));
                 }
                 Err(error) => {
-                    let _ = tx.send_blocking(CoreSignal::Error(error));
+                    let _ = tx.send_blocking(CoreSignal::OnlineDownloadFailed(error));
                 }
             }
         });
@@ -875,11 +1020,11 @@ impl CoreService {
             let result = pollster::block_on(async {
                 match track.source {
                     OnlineSource::Netease => {
-                        rgmusic_core::api::netease_lyric(
-                            &core,
-                            track.id.parse().unwrap_or(0),
-                        )
-                        .await
+                        let nid = track
+                            .id
+                            .parse::<i64>()
+                            .map_err(|_| "网易云歌曲 ID 无效".to_string())?;
+                        rgmusic_core::api::netease_lyric(&core, nid).await
                     }
                     OnlineSource::Qq => {
                         rgmusic_core::api::qq_lyric(&core, track.id.clone()).await
@@ -913,7 +1058,7 @@ impl CoreService {
     pub fn recognize_start(&self) {
         let core = self.core.clone();
         let tx = self.signal_tx.clone();
-        spawn_task(move || {
+        spawn_long_task(move || {
             match pollster::block_on(rgmusic_core::api::recognize::recognize_start(
                 &core,
                 Some("loopback".to_string()),
@@ -1099,15 +1244,24 @@ impl CoreService {
     }
 
     pub fn set_volume(&self, v: f32) {
+        if !v.is_finite() {
+            return;
+        }
         let v = v.clamp(0.0, 1.0);
         self.core.engine.set_volume(v);
         let conn = self.core.db.lock();
         db::set_setting(&conn, "volume", &format!("{v}"));
     }
     pub fn set_volume_live(&self, v: f32) {
-        self.core.engine.set_volume(v.clamp(0.0, 1.0));
+        if v.is_finite() {
+            self.core.engine.set_volume(v.clamp(0.0, 1.0));
+        }
     }
     pub fn set_speed(&self, v: f32) -> Result<(), String> {
+        if !v.is_finite() {
+            return Ok(());
+        }
+        let v = v.clamp(0.5, 2.0);
         self.core.engine.set_speed(v);
         let conn = self.core.db.lock();
         db::set_setting(&conn, "speed", &format!("{v}"));
@@ -1161,7 +1315,7 @@ impl CoreService {
     pub fn download_update_async(&self, info: rgmusic_core::updater::UpdateInfo) {
         let core = self.core.clone();
         let tx = self.signal_tx.clone();
-        spawn_task(move || {
+        spawn_long_task(move || {
             let Some(url) = info.asset_url.clone() else {
                 let _ = tx.send_blocking(CoreSignal::UpdateDownloadFailed("更新包地址无效".into()));
                 return;

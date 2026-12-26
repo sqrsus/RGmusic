@@ -71,7 +71,15 @@ impl Engine {
                 if q.eq_ignore_ascii_case("flac") {
                     "flac".to_string()
                 } else {
-                    q.replace([' ', 'k'], "")
+                    let clean = q.replace(' ', "");
+                    let lower = clean.to_ascii_lowercase();
+                    if let Some(prefix) = lower.strip_suffix("kbps") {
+                        clean[..prefix.len()].to_string()
+                    } else if let Some(prefix) = lower.strip_suffix('k') {
+                        clean[..prefix.len()].to_string()
+                    } else {
+                        clean
+                    }
                 }
             })
             .unwrap_or_else(|| "d".into());
@@ -299,7 +307,7 @@ impl Engine {
                 }
                 // 完整文件和预缓冲争用同一把切歌锁。锁内认领，失败时交还给完整文件。
                 // 探测可能等网络，先准备解码器，提交时才持有切换锁（提交前绝不取消在播读取器）。
-                let Ok((source, _)) = Engine::open_stream_source(shared.clone(), 0) else {
+                let Ok((source, _)) = Engine::open_stream_source(shared.clone(), 0, None) else {
                     return;
                 };
                 let _tx = engine.transition_mu.lock();
@@ -371,7 +379,8 @@ impl Engine {
                             && std::fs::rename(&part, &cache).is_err();
                         let probe_path = if deferred { &part } else { &cache };
                         let mut info = info;
-                        info.path = cache.to_string_lossy().into_owned();
+                        // TrackInfo.path 必须指向当前真实存在的文件：deferred 时仍是 .part
+                        info.path = probe_path.to_string_lossy().into_owned();
                         if info.duration_ms == 0 {
                             info.duration_ms = probe_duration(probe_path);
                         }

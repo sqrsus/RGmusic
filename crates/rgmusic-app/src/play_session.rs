@@ -57,6 +57,18 @@ pub fn load(dir: &Path) -> PlaySession {
 pub fn save(dir: &Path, session: &PlaySession) {
     let target = path(dir);
     if let Ok(raw) = serde_json::to_string_pretty(session) {
-        let _ = std::fs::write(target, raw);
+        // 原子写：先写临时文件再替换，避免进程中断留下半截 JSON 导致会话丢失
+        let tmp = target.with_extension("json.tmp");
+        if std::fs::write(&tmp, &raw).is_ok() {
+            if std::fs::rename(&tmp, &target).is_err() {
+                let _ = std::fs::remove_file(&target);
+                if std::fs::rename(&tmp, &target).is_err() {
+                    let _ = std::fs::write(&target, &raw);
+                }
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::write(&target, &raw);
+        }
     }
 }

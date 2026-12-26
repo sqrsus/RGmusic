@@ -98,10 +98,11 @@ pub struct OnlineCard {
 
 fn text_at(value: &Value, keys: &[&str]) -> String {
     for key in keys {
-        if let Some(text) = value.get(*key).and_then(|v| v.as_str()) {
-            if !text.is_empty() {
-                return text.to_string();
-            }
+        match value.get(*key) {
+            Some(Value::String(text)) if !text.is_empty() => return text.clone(),
+            // 核心侧 NetSong / Toplist 的 id 是 i64，serde 序列化为 JSON 数字
+            Some(Value::Number(num)) if num.is_i64() || num.is_u64() => return num.to_string(),
+            _ => {}
         }
     }
     String::new()
@@ -109,7 +110,16 @@ fn text_at(value: &Value, keys: &[&str]) -> String {
 
 fn number_at(value: &Value, keys: &[&str]) -> u64 {
     for key in keys {
-        if let Some(number) = value.get(*key).and_then(|v| v.as_u64()) {
+        let raw = match value.get(*key) {
+            Some(v @ Value::Number(_)) => v.as_u64().or_else(|| {
+                v.as_f64()
+                    .filter(|n| n.is_finite() && *n > 0.0)
+                    .map(|n| n as u64)
+            }),
+            Some(Value::String(s)) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        };
+        if let Some(number) = raw {
             if number > 0 {
                 return number;
             }
@@ -162,7 +172,14 @@ fn nested_artist(value: &Value) -> String {
 }
 
 fn nested_album(value: &Value) -> (String, String) {
-    if let Some(album) = value.get("al").or_else(|| value.get("album")) {
+    if let Some(album) = value
+        .get("al")
+        .filter(|v| !v.is_null())
+        .or_else(|| value.get("album").filter(|v| !v.is_null()))
+    {
+        if let Some(name) = album.as_str() {
+            return (name.to_string(), String::new());
+        }
         let name = text_at(album, &["name"]);
         let cover = text_at(album, &["picUrl", "pic", "cover"]);
         if !name.is_empty() || !cover.is_empty() {
@@ -190,10 +207,15 @@ pub fn parse_track(source: OnlineSource, value: &Value) -> Option<OnlineTrack> {
     if cover.is_empty() {
         cover = album_cover;
     }
-    let duration_ms = number_at(
-        value,
-        &["duration_ms", "durationMs", "duration", "dt", "interval"],
-    );
+    // NdSong.duration 单位为秒（见 navidrome.rs 字段注释），其余源的 durationMs/duration_ms/dt 已是毫秒
+    let duration_ms = number_at(value, &["duration_ms", "durationMs", "dt"]);
+    let duration_ms = if duration_ms > 0 {
+        duration_ms
+    } else if source == OnlineSource::Navidrome {
+        number_at(value, &["duration"]).saturating_mul(1000)
+    } else {
+        number_at(value, &["duration", "interval"])
+    };
     Some(OnlineTrack {
         source,
         id,
@@ -248,7 +270,7 @@ pub fn parse_cards(value: &Value, id_keys: &[&str]) -> Vec<OnlineCard> {
             if id.is_empty() || title.is_empty() {
                 return None;
             }
-            let subtitle = text_at(item, &["updateFrequency", "subtitle", "creator"]);
+            let subtitle = text_at(item, &["updateFrequency", "updateTime", "subtitle", "creator"]);
             Some(OnlineCard {
                 id,
                 title,
@@ -256,4 +278,57 @@ pub fn parse_cards(value: &Value, id_keys: &[&str]) -> Vec<OnlineCard> {
             })
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn netease_numeric_id_is_accepted() {
+        let value = json!({
+            "id": 347230, "name": "Song", "ar": [{"name": "A1"}, {"name": "A2"}],
+            "al": {"name": "Album", "picUrl": "https://p/c.jpg"}, "dt": 210000, "fee": 8
+        });
+        let t = parse_track(OnlineSource::Netease, &value).expect("numeric id parsed");
+        assert_eq!(t.id, "347230");
+        assert_eq!(t.artist, "A1 / A2");
+        assert_eq!(t.album, "Album");
+        assert_eq!(t.cover, "https://p/c.jpg");
+        assert_eq!(t.duration_ms, 210000);
+        assert!(t.vip);
+    }
+
+    #[test]
+    fn navidrome_seconds_and_string_album() {
+        let value = json!({
+            "id": "nd-1", "title": "ND", "artist": "NA", "album": "ND Album",
+            "duration": 245, "coverUrl": "https://p/nd.jpg"
+        });
+        let t = parse_track(OnlineSource::Navidrome, &value).unwrap();
+        assert_eq!(t.duration_ms, 245_000);
+        assert_eq!(t.album, "ND Album");
+        assert_eq!(t.cover, "https://p/nd.jpg");
+    }
+
+    #[test]
+    fn numeric_toplists_and_qq_subtitle() {
+        let net = json!([{"id": 19723756, "name": "飙升榜", "updateFrequency": "每天更新"}]);
+        let cards = parse_cards(&net, &["id", "dissid"]);
+        assert_eq!(cards.len(), 1);
+        assert_eq!(cards[0].id, "19723756");
+
+        let qq = json!([{"id": 4, "title": "流行指数", "updateTime": "2026-12-26"}]);
+        let cards = parse_cards(&qq, &["id", "dissid"]);
+        assert_eq!(cards[0].subtitle, "2026-12-26");
+    }
+
+    #[test]
+    fn string_number_fields_are_tolerated() {
+        let value = json!({"songmid": "003abc", "title": "QQ", "durationMs": "180000", "album": "QA"});
+        let t = parse_track(OnlineSource::Qq, &value).unwrap();
+        assert_eq!(t.duration_ms, 180_000);
+        assert_eq!(t.album, "QA");
+    }
 }

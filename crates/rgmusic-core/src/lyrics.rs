@@ -58,7 +58,9 @@ fn parse_lrc(text: &str, bilingual: bool) -> Parsed {
             }
         } else {
             let adj = |t: u64| -> u64 {
-                let v = t as i64 + offset_ms;
+                let v = i64::try_from(t)
+                    .unwrap_or(i64::MAX)
+                    .saturating_add(offset_ms);
                 v.max(0) as u64
             };
             let words = words.map(|ws| {
@@ -161,7 +163,7 @@ fn parse_word_tags(s: &str) -> (String, Option<Vec<(u64, u64, String)>>) {
         if w + 1 < words.len() {
             words[w].1 = words[w + 1].0;
         } else {
-            words[w].1 = words[w].0 + 600;
+            words[w].1 = words[w].0.saturating_add(600);
         }
     }
     (text, Some(words))
@@ -266,7 +268,7 @@ fn yrc_line_to_enhanced(line: &str) -> Option<String> {
         let text = words_raw[start..end].trim_matches(['\r', '\n']);
         if !text.is_empty() {
             let cs = fmt_lrc_time(ws);
-            let ce = fmt_lrc_time(ws + wd);
+            let ce = fmt_lrc_time(ws.saturating_add(wd));
             body.push_str(&format!("<{cs}>{text}<{ce}>"));
         }
     }

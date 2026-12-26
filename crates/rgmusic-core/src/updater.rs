@@ -564,23 +564,31 @@ pub fn download(
 
 #[cfg(windows)]
 const UPDATE_SCRIPT: &str = r#"
-$ErrorActionPreference = 'SilentlyContinue'
+$ErrorActionPreference = 'Continue'
 $setup = $env:RGMUSIC_INSTALLER
 $dir = $env:RGMUSIC_APP_DIR
 $exe = $env:RGMUSIC_APP_EXE
+$exitCode = 1
 try {
     Start-Sleep -Seconds 2
     $actualHash = (Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash
     if ($actualHash -and $actualHash -eq $env:RGMUSIC_INSTALLER_HASH) {
         if ($dir.EndsWith('\')) { $dir += '.' }
-        Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/NORESTART','/SUPPRESSMSGBOXES',('/DIR="' + $dir + '"')) -Wait
+        $p = Start-Process -FilePath $setup -ArgumentList @('/VERYSILENT','/NORESTART','/SUPPRESSMSGBOXES',('/DIR="' + $dir + '"')) -Wait -PassThru
+        $exitCode = $p.ExitCode
     }
+} catch {
+    $exitCode = 1
 } finally {
     Start-Sleep -Milliseconds 500
     Start-Process -FilePath $exe
     Start-Sleep -Seconds 2
-    Remove-Item -LiteralPath $setup -Force
-    Remove-Item -LiteralPath $PSCommandPath -Force
+    if ($exitCode -eq 0) {
+        Remove-Item -LiteralPath $setup -Force -ErrorAction SilentlyContinue
+    } else {
+        "$((Get-Date).ToString('s')) installer exit=$exitCode" | Out-File -FilePath ($setup + '.install-error.log') -Encoding utf8
+    }
+    Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
 }
 "#;
 

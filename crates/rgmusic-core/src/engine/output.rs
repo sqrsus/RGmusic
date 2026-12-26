@@ -290,8 +290,9 @@ impl Engine {
     pub fn switch_output_device(self: &Arc<Self>, name: Option<&str>) -> Result<(), String> {
         let _tx = self.transition_mu.lock();
         let _busy = BusyGuard::new(&self.rebuilding);
-        // 独占模式：按新设备重建独占会话
+        // 独占模式：按新设备重建独占会话；失败回退共享时优先回到原设备偏好
         let switching_exclusive = self.excl_active();
+        let mut pref_for_shared: Option<String> = name.map(|s| s.to_string());
         if switching_exclusive {
             self.cancel_stream_readers();
             let info = self.current.read().clone().ok_or_else(|| {
@@ -304,7 +305,8 @@ impl Engine {
             match self.rebuild_exclusive_at(&info, pos, was_paused) {
                 Ok(()) => return Ok(()),
                 Err(reason) => {
-                    self.set_device_preference(previous.as_deref());
+                    pref_for_shared = previous;
+                    self.set_device_preference(pref_for_shared.as_deref());
                     let _ = self.events.emit_json(
                         "player://exclusive-fallback",
                         serde_json::json!({ "reason": reason }),
@@ -320,7 +322,7 @@ impl Engine {
         let volume = f32::from_bits(self.volume.load(Ordering::Relaxed));
         let varispeed = self.effective_varispeed();
 
-        let (sink, latency_ms) = self.out.open(name, true).inspect_err(|_| {
+        let (sink, latency_ms) = self.out.open(pref_for_shared.as_deref(), true).inspect_err(|_| {
             if switching_exclusive {
                 self.stopped.store(true, Ordering::Release);
                 self.notify_smtc();
@@ -334,7 +336,7 @@ impl Engine {
         }
         self.shared_broken.store(false, Ordering::Relaxed);
         self.output_latency_ms.store(latency_ms, Ordering::Relaxed);
-        self.set_device_preference(name);
+        self.set_device_preference(pref_for_shared.as_deref());
 
         // 已停止或自然播完（sink 为空）时只换输出流，不自发重新起播
         if let Some(info) = info {
@@ -372,10 +374,11 @@ impl Engine {
         let prev_excl = self.excl.read().clone();
         if let Some(ctl) = prev_excl {
             let released = wasapi_out::wait_session_exit(&ctl, 2500);
-            if !released {
-                eprintln!("[engine] 切共享前独占会话未退出，设备可能仍被占用");
+            if released {
+                *self.excl.write() = None;
+            } else {
+                eprintln!("[engine] 切共享前独占会话未退出，保留控制句柄");
             }
-            *self.excl.write() = None;
             self.shared_broken.store(true, Ordering::Relaxed);
         }
         if self.shared_broken.load(Ordering::Relaxed) && self.rebuild_shared_output() {

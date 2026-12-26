@@ -54,9 +54,19 @@ impl HotkeyService {
         let mut by_id: HashMap<u32, HotkeyAction> = HashMap::new();
         for (action, combo) in bindings {
             let normalized = normalize(combo);
-            let hotkey = HotKey::try_from(normalized.as_str()).map_err(|e| e.to_string())?;
+            let hotkey = match HotKey::try_from(normalized.as_str()) {
+                Ok(hotkey) => hotkey,
+                Err(e) => {
+                    log::warn!("[hotkeys] 忽略无效热键组合 {combo} ({normalized}): {e}");
+                    continue;
+                }
+            };
+            if let Err(e) = manager.register(hotkey) {
+                // 单个热键被占用或冲突时仅跳过该项，不影响其余热键生效
+                log::warn!("[hotkeys] 注册热键 {combo} ({normalized}) 失败: {e}");
+                continue;
+            }
             by_id.insert(hotkey.id(), parse_action(action));
-            manager.register(hotkey).map_err(|e| e.to_string())?;
             hotkeys.push(hotkey);
         }
 

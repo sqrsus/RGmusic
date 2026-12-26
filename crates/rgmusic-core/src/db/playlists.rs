@@ -162,80 +162,63 @@ pub fn set_playlist_origin(conn: &Connection, id: i64, name: &str) {
     );
 }
 
-pub fn delete_playlist(conn: &Connection, id: i64) {
-    let _ = conn.execute("DELETE FROM playlists WHERE id = ?1", params![id]);
-    let _ = conn.execute(
+pub fn delete_playlist(conn: &Connection, id: i64) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM playlists WHERE id = ?1", params![id])?;
+    tx.execute(
         "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
         params![id],
-    );
+    )?;
+    tx.commit()
 }
 
-pub fn delete_playlists(conn: &Connection, ids: &[i64]) {
+pub fn delete_playlists(conn: &Connection, ids: &[i64]) -> Result<(), String> {
     if ids.is_empty() {
-        return;
+        return Ok(());
     }
-    match conn.unchecked_transaction() {
-        Ok(tx) => {
-            for &id in ids {
-                let _ = tx.execute("DELETE FROM playlists WHERE id = ?1", params![id]);
-                let _ = tx.execute(
-                    "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
-                    params![id],
-                );
-            }
-            if let Err(e) = tx.commit() {
-                eprintln!("[db] delete_playlists commit 失败: {e}");
-            }
-        }
-        Err(e) => {
-            eprintln!("[db] delete_playlists 开启事务失败，回退逐个删除: {e}");
-            for &id in ids {
-                delete_playlist(conn, id);
-            }
-        }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    for &id in ids {
+        tx.execute("DELETE FROM playlists WHERE id = ?1", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM playlist_tracks WHERE playlist_id = ?1",
+            params![id],
+        )
+        .map_err(|e| e.to_string())?;
     }
+    tx.commit().map_err(|e| e.to_string())
 }
 
 /// 重命名播放列表。远程导入的列表若还没记录原始导入名，先以当前名
 ///（即当初的导入名）回填 origin_name，再写入新名——改名不影响重导入合并。
-pub fn rename_playlist(conn: &Connection, id: i64, name: &str) {
-    let _ = conn.execute(
+pub fn rename_playlist(conn: &Connection, id: i64, name: &str) -> rusqlite::Result<()> {
+    conn.execute(
         "UPDATE playlists SET
            origin_name = CASE WHEN origin_name = '' AND remote_pid != '' THEN name ELSE origin_name END,
            name = ?2
          WHERE id = ?1",
         params![id, name],
-    );
+    )?;
+    Ok(())
 }
 
 /// 播放列表手动排序：按传入的 id 序列重写 sort_pos（1 起）。
 /// 单事务提交（千条列表拖一次排序不该产生上千个独立写事务），
 /// 且 position 未变的行跳过写入
-pub fn reorder_playlists(conn: &Connection, ids: &[i64]) {
+pub fn reorder_playlists(conn: &Connection, ids: &[i64]) -> Result<(), String> {
     if ids.is_empty() {
-        return;
+        return Ok(());
     }
-    let updates: Vec<(i64, i64)> = ids
-        .iter()
-        .enumerate()
-        .map(|(i, id)| ((i + 1) as i64, *id))
-        .collect();
-    if let Ok(tx) = conn.unchecked_transaction() {
-        for (pos, id) in &updates {
-            let _ = tx.execute(
-                "UPDATE playlists SET sort_pos = ?1 WHERE id = ?2 AND sort_pos != ?1",
-                params![pos, id],
-            );
-        }
-        let _ = tx.commit();
-    } else {
-        for (pos, id) in &updates {
-            let _ = conn.execute(
-                "UPDATE playlists SET sort_pos = ?1 WHERE id = ?2",
-                params![pos, id],
-            );
-        }
+    let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
+    for (i, id) in ids.iter().enumerate() {
+        let pos = (i + 1) as i64;
+        tx.execute(
+            "UPDATE playlists SET sort_pos = ?1 WHERE id = ?2 AND sort_pos != ?1",
+            params![pos, id],
+        )
+        .map_err(|e| e.to_string())?;
     }
+    tx.commit().map_err(|e| e.to_string())
 }
 
 pub fn add_online_to_playlist(

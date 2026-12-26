@@ -21,7 +21,10 @@ use crate::wasapi_out;
 
 mod cache;
 mod exclusive;
+mod monitor;
 mod output;
+
+pub use monitor::spawn_monitor;
 
 use output::OutputHost;
 
@@ -99,7 +102,7 @@ pub struct OutputDeviceInfo {
     pub is_default: bool,
 }
 
-pub(crate) const SUPERSEDED: &str = "PLAY_SUPERSEDED";
+pub const SUPERSEDED: &str = "PLAY_SUPERSEDED";
 
 #[derive(Default)]
 struct PlayIntent {
@@ -236,6 +239,10 @@ pub struct Engine {
     shared_broken: AtomicBool,
     /// 活跃的独占播放会话（共享模式播放时为 None）
     excl: RwLock<Option<wasapi_out::ExclusiveCtl>>,
+    /// 当前采样源上报的不可恢复解码/IO 错误（由 monitor 消费并发射 player://error）
+    audio_error: Arc<Mutex<Option<String>>>,
+    /// monitor 线程只启动一次的防重入标志
+    monitor_started: AtomicBool,
 }
 
 impl Engine {
@@ -333,6 +340,8 @@ impl Engine {
             fx: fx_shared,
             shared_broken: AtomicBool::new(false),
             excl: RwLock::new(None),
+            audio_error: Arc::new(Mutex::new(None)),
+            monitor_started: AtomicBool::new(false),
         })
     }
     // ---------- 播放 ----------
@@ -441,18 +450,38 @@ impl Engine {
         let streaming = self.active_streaming.read().clone();
         if let Some((spath, shared)) = streaming {
             if spath == path {
-                return Self::open_stream_source(shared, skip_ms);
+                return Self::open_stream_source(
+                    shared,
+                    skip_ms,
+                    Some(self.audio_error.clone()),
+                );
             }
         }
-        open_playable_source(path, skip_ms)
+        if !Path::new(path).exists() {
+            if let Some(stripped) = path.strip_suffix(".part") {
+                if Path::new(stripped).exists() {
+                    return open_playable_source(
+                        stripped,
+                        skip_ms,
+                        Some(self.audio_error.clone()),
+                    );
+                }
+            }
+        }
+        open_playable_source(path, skip_ms, Some(self.audio_error.clone()))
     }
 
-    fn open_stream_source(
+    pub(super) fn open_stream_source(
         shared: Arc<crate::streaming::StreamingDownload>,
         skip_ms: u64,
+        error_sink: Option<Arc<Mutex<Option<String>>>>,
     ) -> Result<(Box<dyn Source + Send>, u64), String> {
         if shared.is_mp4() {
             return crate::symdec::SymphoniaSource::open_streaming(shared, skip_ms).map(|s| {
+                let s = match error_sink {
+                    Some(sink) => s.with_error_sink(sink),
+                    None => s,
+                };
                 let actual = s.start_ms();
                 (Box::new(s) as Box<dyn Source + Send>, actual)
             });
@@ -537,6 +566,7 @@ impl Engine {
             sink.stop();
             *sink = new_sink;
         }
+        *self.audio_error.lock() = None;
         // 旧 sink 已停后再清零 pos_ms，避免旧 EqSource 最后一帧把 pos_ms 写回旧位置
         self.pos_ms.store(0, Ordering::Relaxed);
         self.user_paused.store(false, Ordering::Relaxed);
@@ -612,6 +642,11 @@ impl Engine {
         }
         let sink = self.sink.read();
         if sink.empty() {
+            // sink 已空也要记录暂停意图，避免 monitor/轮询误判仍在自动连播
+            self.user_paused.store(true, Ordering::Relaxed);
+            drop(sink);
+            self.notify_smtc();
+            self.emit_state(false);
             return;
         }
         sink.pause();
@@ -637,7 +672,12 @@ impl Engine {
         if self.sink.read().empty() {
             let info = self.current.read().clone();
             if let Some(info) = info {
-                let _ = self.play_file(info);
+                if let Err(e) = self.play_file(info) {
+                    let _ = self.events.emit_json(
+                        "player://error",
+                        serde_json::json!({ "message": e }),
+                    );
+                }
             }
             return;
         }
@@ -725,7 +765,11 @@ impl Engine {
                 let exclusive = self.excl_active() || self.excl.read().is_some();
                 stream.cancel_readers();
                 drop(_tx);
-                let prepared = Self::open_stream_source(stream.clone(), ms);
+                let prepared = Self::open_stream_source(
+                    stream.clone(),
+                    ms,
+                    Some(self.audio_error.clone()),
+                );
                 let _commit = self.transition_mu.lock();
                 if !valid()
                     || !self
@@ -755,7 +799,11 @@ impl Engine {
                                 serde_json::json!({ "reason": reason }),
                             );
                             self.ensure_shared_output();
-                            match Self::open_stream_source(stream, actual) {
+                            match Self::open_stream_source(
+                                stream,
+                                actual,
+                                Some(self.audio_error.clone()),
+                            ) {
                                 Ok((fallback_src, fallback_pos)) => {
                                     return self.replace_shared_source(
                                         &info,
@@ -874,6 +922,7 @@ impl Engine {
         self.dur_ms.store(dur, Ordering::Relaxed);
         let sink = self.sink.read();
         sink.clear();
+        *self.audio_error.lock() = None;
         if self.stopped.load(Ordering::Acquire) {
             return Ok(());
         }
@@ -953,6 +1002,10 @@ impl Engine {
 
     pub fn is_busy(&self) -> bool {
         self.rebuilding.load(Ordering::Acquire) > 0 || self.switching.load(Ordering::Acquire) > 0
+    }
+
+    pub fn play_seq_value(&self) -> u64 {
+        self.play_seq.load(Ordering::Acquire)
     }
 
     pub fn is_active(&self) -> bool {
@@ -1045,16 +1098,21 @@ fn is_mp4_container(path: &str) -> bool {
 }
 
 pub(crate) fn has_audio_frame(path: &Path) -> bool {
-    open_playable_source(&path.to_string_lossy(), 0)
+    open_playable_source(&path.to_string_lossy(), 0, None)
         .is_ok_and(|(mut source, _)| source.next().is_some())
 }
 
 fn open_playable_source(
     path: &str,
     skip_ms: u64,
+    error_sink: Option<Arc<Mutex<Option<String>>>>,
 ) -> Result<(Box<dyn rodio::Source + Send>, u64), String> {
     if is_mp4_container(path) {
         let src = crate::symdec::SymphoniaSource::open_at(path, skip_ms)?;
+        let src = match error_sink {
+            Some(sink) => src.with_error_sink(sink),
+            None => src,
+        };
         let actual = src.start_ms();
         return Ok((Box::new(src), actual));
     }

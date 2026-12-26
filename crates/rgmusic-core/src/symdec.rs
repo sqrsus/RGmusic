@@ -44,6 +44,11 @@ pub struct SymphoniaSource {
     /// 文件是否已读到末尾
     eos: bool,
     errors: u32,
+    resets: u32,
+    /// 异常终止原因上报槽（与 Engine 共享；None 表示纯 EOF 正常结束）
+    error_sink: Option<std::sync::Arc<parking_lot::Mutex<Option<String>>>>,
+    /// 边下边播流状态（用于区分正常 EOF 与下载失败导致的 UnexpectedEof）
+    stream: Option<std::sync::Arc<crate::streaming::StreamingDownload>>,
 }
 
 impl SymphoniaSource {
@@ -106,7 +111,10 @@ impl SymphoniaSource {
                 format!("打开下载缓存失败: {e}")
             })?;
             match Self::open_source(Box::new(unseekable), "", target_ms, false) {
-                Ok(src) => Ok(src),
+                Ok(mut src) => {
+                    src.stream = Some(shared.clone());
+                    Ok(src)
+                }
                 Err(_) => {
                     // 回退：例如 moov 在尾部的非 faststart m4a，允许 seek 等待文件尾部 moov
                     let seekable = crate::streaming::StreamingFile::open_generation(
@@ -117,7 +125,10 @@ impl SymphoniaSource {
                     .map_err(|e| {
                         format!("打开下载缓存失败: {e}")
                     })?;
-                    Self::open_source(Box::new(seekable), "", target_ms, true)
+                    Self::open_source(Box::new(seekable), "", target_ms, true).map(|mut src| {
+                        src.stream = Some(shared.clone());
+                        src
+                    })
                 }
             }
         };
@@ -213,6 +224,9 @@ impl SymphoniaSource {
             frames_out: 0,
             eos: false,
             errors: 0,
+            resets: 0,
+            error_sink: None,
+            stream: None,
         };
         // seek：可寻址文件优先走容器索引 O(1) 瞬时跳转（MP4 stts/stco），
         // 非寻址增量流（如边下边播 fMP4）或索引跳转失败时回退按包时间戳跳过（纯 demux，不解码）
@@ -330,6 +344,24 @@ impl SymphoniaSource {
         self.frames_out
     }
 
+    pub fn with_error_sink(
+        mut self,
+        sink: std::sync::Arc<parking_lot::Mutex<Option<String>>>,
+    ) -> Self {
+        self.error_sink = Some(sink);
+        self
+    }
+
+    /// 标记不可恢复的异常终止（写入 Engine 错误槽供 monitor 发 player://error）
+    fn fail(&mut self, msg: &str) -> bool {
+        eprintln!("[symdec] {msg}");
+        if let Some(sink) = &self.error_sink {
+            *sink.lock() = Some(msg.to_string());
+        }
+        self.eos = true;
+        false
+    }
+
     /// 解码音频包并追加到持久缓冲。返回 false = 到末尾或不可恢复。
     fn decode_one(&mut self) -> bool {
         loop {
@@ -343,15 +375,39 @@ impl SymphoniaSource {
                 .unwrap_or_else(|| self.format.next_packet())
             {
                 Ok(p) => p,
-                Err(SymphoniaError::ResetRequired) | Err(SymphoniaError::IoError(_)) => {
-                    // isomp4 到末尾表现为 IoError(UnexpectedEof)
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
+                    self.resets += 1;
+                    if self.resets > 8 {
+                        return self.fail("流式容器频繁请求重置解码器，终止播放");
+                    }
+                    continue;
+                }
+                Err(SymphoniaError::IoError(e)) => {
+                    if e.kind() != std::io::ErrorKind::UnexpectedEof {
+                        return self.fail(&format!("读取音频数据失败: {e}"));
+                    }
+                    // 边下边播场景下下载失败也会让读取器返回 UnexpectedEof，不能当成自然播完
+                    if let Some(stream) = &self.stream {
+                        let (_, _, _done, failed) = stream.snapshot();
+                        if failed {
+                            return self.fail("网络音频下载失败或不完整，流已中断");
+                        }
+                    }
+                    // isomp4 完整读到末尾表现为 IoError(UnexpectedEof)
                     self.eos = true;
                     return false;
                 }
+                Err(SymphoniaError::DecodeError(e)) => {
+                    // 单个坏包 demux 失败可尝试跳过，连续坏包才终止
+                    self.errors += 1;
+                    if self.errors >= MAX_DECODE_ERRORS {
+                        return self.fail(&format!("音频流损坏，连续解封装失败: {e}"));
+                    }
+                    continue;
+                }
                 Err(e) => {
-                    eprintln!("[symdec] 读取音频包失败: {e}");
-                    self.eos = true;
-                    return false;
+                    return self.fail(&format!("读取音频包失败: {e}"));
                 }
             };
             if packet.track_id() != self.track_id {
@@ -360,6 +416,7 @@ impl SymphoniaSource {
             match self.decoder.decode(&packet) {
                 Ok(decoded) => {
                     self.errors = 0;
+                    self.resets = 0;
                     let spec = *decoded.spec();
                     self.channels = spec.channels.count() as u16;
                     self.sample_rate = spec.rate;
@@ -391,15 +448,20 @@ impl SymphoniaSource {
                     self.errors += 1;
                     eprintln!("[symdec] 解码错误（ts={}）: {e}", packet.ts());
                     if self.errors >= MAX_DECODE_ERRORS {
-                        self.eos = true;
-                        return false;
+                        return self.fail("音频流损坏，连续解码失败");
+                    }
+                    continue;
+                }
+                Err(SymphoniaError::ResetRequired) => {
+                    self.decoder.reset();
+                    self.resets += 1;
+                    if self.resets > 8 {
+                        return self.fail("解码器频繁请求重置，终止播放");
                     }
                     continue;
                 }
                 Err(e) => {
-                    eprintln!("[symdec] 解码终止: {e}");
-                    self.eos = true;
-                    return false;
+                    return self.fail(&format!("音频解码终止: {e}"));
                 }
             }
         }

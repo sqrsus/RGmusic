@@ -157,8 +157,8 @@ pub struct NewTrack {
     pub mtime: i64,
 }
 
-pub fn upsert_track(conn: &Connection, t: &NewTrack) {
-    let _ = conn.execute(
+pub fn upsert_track(conn: &Connection, t: &NewTrack) -> rusqlite::Result<()> {
+    conn.execute(
         r#"INSERT INTO tracks(path, title, artist, album, album_artist, track_no, disc, year,
              duration, format, bitrate, sample_rate, bit_depth, cover, lrc_path, size, mtime, added_at)
            VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)
@@ -171,7 +171,8 @@ pub fn upsert_track(conn: &Connection, t: &NewTrack) {
             t.duration, t.format, t.bitrate, t.sample_rate, t.bit_depth, t.cover, t.lrc_path,
             t.size, t.mtime, now_secs(),
         ],
-    );
+    )?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -226,6 +226,20 @@ fn main() {
         log::info!("[boot] keys bound");
         let theme = Theme::load();
         let geometry = window_state::load();
+        let display_bounds: Vec<(f32, f32, f32, f32)> = cx
+            .displays()
+            .iter()
+            .map(|d| {
+                let b = d.visible_bounds();
+                (
+                    b.origin.x.as_f32(),
+                    b.origin.y.as_f32(),
+                    b.size.width.as_f32(),
+                    b.size.height.as_f32(),
+                )
+            })
+            .collect();
+        let geometry = window_state::clamp_to_visible(geometry, &display_bounds);
         log::info!("[boot] geometry {:?}", geometry);
         let bounds = Bounds {
             origin: point(px(geometry.x), px(geometry.y)),

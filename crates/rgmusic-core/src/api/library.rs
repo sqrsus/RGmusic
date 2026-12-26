@@ -117,7 +117,7 @@ fn drop_paths_task(core: &std::sync::Arc<AppCore>, paths: Vec<String>) -> Result
             let app_data = core.app_data.clone();
             if let Some(t) = library::parse_track(&pb, &app_data) {
                 let conn = core.db.lock();
-                db::upsert_track(&conn, &t);
+                db::upsert_track(&conn, &t).map_err(|e| e.to_string())?;
                 if let Some(meta) = db::get_track_by_path(&conn, &t.path) {
                     tracks_added.push(meta);
                 }
@@ -154,7 +154,7 @@ pub async fn like_tracks(
             for id in &ids {
                 db::like_track(&tx, *id, liked);
             }
-            let _ = tx.commit();
+            tx.commit().map_err(|e| e.to_string())?;
         }
         Err(_) => {
             for id in &ids {

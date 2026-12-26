@@ -109,11 +109,39 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    let (tx, rx) = async_channel::bounded(1);
-    std::thread::spawn(move || {
-        let _ = tx.send_blocking(f());
+    type Job = Box<dyn FnOnce() + Send + 'static>;
+    static POOL: std::sync::OnceLock<async_channel::Sender<Job>> = std::sync::OnceLock::new();
+    let tx = POOL.get_or_init(|| {
+        let (tx, rx) = async_channel::bounded::<Job>(256);
+        for i in 0..32 {
+            let rx = rx.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("rgmusic-blocking-{i}"))
+                .spawn(move || {
+                    while let Ok(job) = rx.recv_blocking() {
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    }
+                });
+        }
+        tx
     });
-    rx.recv().await.map_err(|e| {
+
+    let (done_tx, done_rx) = async_channel::bounded(1);
+    let job: Job = Box::new(move || {
+        let _ = done_tx.send_blocking(f());
+    });
+    match tx.try_send(job) {
+        Ok(()) => {}
+        Err(async_channel::TrySendError::Full(job))
+        | Err(async_channel::TrySendError::Closed(job)) => {
+            // 队列饱和或线程池关闭时回退独立 OS 线程，避免请求无限排队或丢失
+            std::thread::Builder::new()
+                .name("rgmusic-blocking-fallback".into())
+                .spawn(move || job())
+                .map_err(|e| format!("后台任务启动失败：{e}"))?;
+        }
+    }
+    done_rx.recv().await.map_err(|e| {
         format!("后台任务失败：{e}")
     })?
 }

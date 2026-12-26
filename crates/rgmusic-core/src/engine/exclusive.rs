@@ -36,7 +36,10 @@ impl Engine {
             let prev_excl = self.excl.read().clone();
             if let Some(ctl) = prev_excl {
                 if !wasapi_out::wait_session_exit(&ctl, 2500) {
-                    eprintln!("[engine] 旧独占会话未按时退出，继续尝试新会话");
+                    // 与协商超时一致：保留控制句柄以便后续终止，绝不制造无句柄孤儿会话
+                    *self.excl.write() = Some(ctl);
+                    self.shared_broken.store(true, Ordering::Relaxed);
+                    return Err("旧独占会话未按时退出，已保留控制句柄".into());
                 }
             }
             *self.excl.write() = None;
@@ -88,6 +91,7 @@ impl Engine {
             }
             self.shared_broken.store(true, Ordering::Relaxed);
             self.sink.read().clear();
+            *self.audio_error.lock() = None;
             self.pos_ms.store(skip_ms, Ordering::Relaxed);
             let dur = if info.duration_ms > 0 {
                 info.duration_ms
@@ -157,11 +161,15 @@ impl Engine {
         // 设备被独占期间新共享流打不开，会落得"关了独占还是无声"
         let prev_excl = self.excl.read().clone();
         if let Some(ctl) = prev_excl {
-            if !wasapi_out::wait_session_exit(&ctl, 2500) {
-                eprintln!("[engine] 独占会话未按时退出，设备可能仍被占用");
+            if wasapi_out::wait_session_exit(&ctl, 2500) {
+                *self.excl.write() = None;
+            } else {
+                // 会话线程未退出时保留控制句柄，避免遗留失控的孤儿独占会话
+                eprintln!("[engine] 独占会话未按时退出，保留控制句柄");
             }
+        } else {
+            *self.excl.write() = None;
         }
-        *self.excl.write() = None;
         self.shared_broken.store(true, Ordering::Relaxed);
         let result = (|| -> Result<(), String> {
             if self.rebuild_shared_output() {

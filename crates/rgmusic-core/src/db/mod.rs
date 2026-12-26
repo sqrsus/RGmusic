@@ -615,8 +615,8 @@ mod migration_tests {
             size: 1000,
             mtime: 1,
         };
-        upsert_track(&conn, &make_track(&in_parent_only));
-        upsert_track(&conn, &make_track(&in_child));
+        upsert_track(&conn, &make_track(&in_parent_only)).unwrap();
+        upsert_track(&conn, &make_track(&in_child)).unwrap();
 
         // 移除子目录：父目录仍在监控，子目录里的曲目不应被标 missing
         remove_folder(&conn, child_id);

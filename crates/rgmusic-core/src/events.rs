@@ -185,7 +185,13 @@ impl EventBus {
             .lock()
             .insert(event.topic().to_string(), event.payload());
         let mut subs = self.subscribers.lock();
-        subs.retain(|tx| tx.try_send(event.clone()).is_ok());
+        subs.retain(|tx| match tx.try_send(event.clone()) {
+            Ok(()) => true,
+            // 队列瞬时积压只丢弃当前帧（状态快照仍可通过 latest() 拉取），
+            // 绝不能把仍存活的订阅者误删，否则后续关键事件永久丢失。
+            Err(async_channel::TrySendError::Full(_)) => true,
+            Err(async_channel::TrySendError::Closed(_)) => false,
+        });
     }
 
     pub fn emit_json(&self, topic: &str, payload: Value) {
@@ -243,5 +249,28 @@ mod tests {
         bus.publish_latest("fx://spectrum", json!({ "bands": [0.5] }));
         assert!(rx.try_recv().is_err());
         assert_eq!(bus.latest("fx://spectrum").unwrap()["bands"][0], 0.5);
+    }
+
+    #[test]
+    fn full_queue_keeps_live_subscriber_and_drops_closed() {
+        let bus = EventBus::new();
+        let rx = bus.subscribe();
+        for i in 0..2048 {
+            bus.emit_json("audit://flood", json!({ "i": i }));
+        }
+        // 第 2049 条遇到 Full：订阅应保留
+        bus.emit_json("audit://flood", json!({ "i": 99999 }));
+        let mut drained = 0;
+        while rx.try_recv().is_ok() {
+            drained += 1;
+        }
+        assert_eq!(drained, 2048);
+        assert!(!rx.is_closed());
+        bus.emit_json("player://state", json!({ "playing": true }));
+        let ev = rx.try_recv().expect("subscriber still connected after Full");
+        assert!(matches!(*ev, CoreEvent::PlayerState(_)));
+        drop(rx);
+        bus.emit_json("player://state", json!({ "playing": false }));
+        assert_eq!(bus.subscribers.lock().len(), 0);
     }
 }

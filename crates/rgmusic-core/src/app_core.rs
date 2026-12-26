@@ -42,7 +42,7 @@ impl AppCore {
         let close_to_tray = db::get_setting(&db, "close_action")
             .map(|action| action != "exit")
             .unwrap_or(true);
-        Arc::new(Self {
+        let core = Arc::new(Self {
             db: Mutex::new(db),
             engine,
             app_data,
@@ -57,7 +57,9 @@ impl AppCore {
             recent_rev: AtomicU64::new(0),
             pending_wake_events: Mutex::new(Vec::new()),
             player: Mutex::new(PlayerController::default()),
-        })
+        });
+        crate::engine::spawn_monitor(&core);
+        core
     }
 
     /// Authoritative queue/player state machine.

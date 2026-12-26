@@ -24,6 +24,21 @@ use super::{is_audio, norm_path};
 static SCAN_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static SCAN_RERUN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// panic（unwind 模式下）或线程提前退出时兜底复位防重入标志，避免扫描永久卡死
+struct ScanRunningGuard {
+    finished: bool,
+}
+
+impl Drop for ScanRunningGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            use std::sync::atomic::Ordering;
+            SCAN_RERUN.store(false, Ordering::SeqCst);
+            SCAN_RUNNING.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 pub fn spawn_scan(core: &Arc<AppCore>) {
     use std::sync::atomic::Ordering;
     if SCAN_RUNNING.swap(true, Ordering::SeqCst) {
@@ -31,21 +46,32 @@ pub fn spawn_scan(core: &Arc<AppCore>) {
         return;
     }
     let a = core.clone();
-    std::thread::spawn(move || {
-        loop {
-            run_scan(a.clone());
-            if !SCAN_RERUN.swap(false, Ordering::SeqCst) {
-                // 收尾竞态：swap 读到 false 之后、RUNNING 置 false 之前，
-                // 新调用方可能登记 RERUN 后离开——置 false 后复查一次，
-                // 有人登记就接管继续跑（lost wakeup 防护）
-                SCAN_RUNNING.store(false, Ordering::SeqCst);
-                if SCAN_RERUN.load(Ordering::SeqCst) && !SCAN_RUNNING.swap(true, Ordering::SeqCst) {
-                    continue;
+    if let Err(e) = std::thread::Builder::new()
+        .name("library-scan".into())
+        .spawn(move || {
+            let mut guard = ScanRunningGuard { finished: false };
+            loop {
+                run_scan(a.clone());
+                if !SCAN_RERUN.swap(false, Ordering::SeqCst) {
+                    // 收尾竞态：swap 读到 false 之后、RUNNING 置 false 之前，
+                    // 新调用方可能登记 RERUN 后离开——置 false 后复查一次，
+                    // 有人登记就接管继续跑（lost wakeup 防护）
+                    SCAN_RUNNING.store(false, Ordering::SeqCst);
+                    if SCAN_RERUN.load(Ordering::SeqCst)
+                        && !SCAN_RUNNING.swap(true, Ordering::SeqCst)
+                    {
+                        continue;
+                    }
+                    break;
                 }
-                break;
             }
-        }
-    });
+            guard.finished = true;
+        })
+    {
+        eprintln!("[library] 启动扫描线程失败: {e}");
+        SCAN_RUNNING.store(false, Ordering::SeqCst);
+        SCAN_RERUN.store(false, Ordering::SeqCst);
+    }
 }
 
 pub fn run_scan(core: Arc<AppCore>) {
@@ -166,17 +192,28 @@ pub fn run_scan(core: Arc<AppCore>) {
             // 事务开启失败（理论上仅 IO 故障）回退逐条写入
             match conn.unchecked_transaction() {
                 Ok(tx) => {
+                    let mut write_ok = true;
                     for t in parsed.into_iter().flatten() {
-                        db::upsert_track(&tx, &t);
+                        if let Err(e) = db::upsert_track(&tx, &t) {
+                            eprintln!("[library] 写入曲目失败: {e}");
+                            write_ok = false;
+                            break;
+                        }
                     }
-                    if let Err(e) = tx.commit() {
-                        eprintln!("[library] 入库事务提交失败: {e}");
+                    if write_ok {
+                        if let Err(e) = tx.commit() {
+                            eprintln!("[library] 入库事务提交失败: {e}");
+                        }
+                    } else {
+                        drop(tx);
                     }
                 }
                 Err(e) => {
                     eprintln!("[library] 开启入库事务失败，回退逐条写入: {e}");
                     for t in parsed.into_iter().flatten() {
-                        db::upsert_track(&conn, &t);
+                        if let Err(err) = db::upsert_track(&conn, &t) {
+                            eprintln!("[library] 单条写入曲目失败: {err}");
+                        }
                     }
                 }
             };
@@ -213,9 +250,15 @@ pub fn run_scan(core: Arc<AppCore>) {
 /// 定期基于目录元数据指纹检测监控文件夹内音频与 `.lrc` 歌词的新增、删除、重命名与修改，
 /// 发现变更后等待 2 秒写入稳定期即自动触发增量扫描入库，无需手动进设置页点“重新扫描”。
 pub fn spawn_folder_watcher(core: Arc<AppCore>) {
+    static WATCHER_STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if WATCHER_STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
     std::thread::Builder::new()
         .name("library-folder-watcher".into())
         .spawn(move || {
+            let weak = std::sync::Arc::downgrade(&core);
+            drop(core);
             let compute_fingerprint = |folders: &[crate::models::Folder]| -> (usize, u64) {
                 let mut count = 0usize;
                 let mut acc = 0xcbf2_9ce4_8422_2325u64;
@@ -268,6 +311,7 @@ pub fn spawn_folder_watcher(core: Arc<AppCore>) {
 
             let mut last_fp: Option<(usize, u64)> = None;
             loop {
+                let Some(core) = weak.upgrade() else { break };
                 let suspended = core
                     .engine
                     .frontend_suspended

@@ -377,24 +377,23 @@ fn download_to_dest(
     })();
     drop(file);
     if let Err(e) = dl {
-        // 已发过进度则先清掉进度条；错误提示由命令返回值统一 toast，避免重复弹窗
+        // 已发过进度则清掉进度条：必须带 failed 标记，避免 UI 把清条误判为“下载完成”。
+        // 错误提示由命令返回值统一 toast，避免重复弹窗
         if emitted {
             let _ = core.emit_to(
                 crate::events::EventTarget::Main,
                 "download://progress",
-                json!({ "url": &title, "done": true, "manual": true }),
+                json!({ "url": &title, "done": true, "failed": true, "manual": true }),
             );
         }
         return Err(e);
     }
     let finish_err = |msg: String| -> Result<String, String> {
-        if emitted {
-            let _ = core.emit_to(
-                crate::events::EventTarget::Main,
-                "download://progress",
-                json!({ "url": &title, "done": true, "manual": true }),
-            );
-        }
+        let _ = core.emit_to(
+            crate::events::EventTarget::Main,
+            "download://progress",
+            json!({ "url": &title, "done": true, "failed": true, "manual": true }),
+        );
         Err(msg)
     };
     // 完整性校验：长度不符（连接中途断开被当成 EOF、超上限被截断）不能当成功
@@ -430,11 +429,6 @@ fn download_to_dest(
     if let Err(e) = std::fs::rename(part, &final_dest) {
         return finish_err(format!("保存文件失败: {e}"));
     }
-    let _ = core.emit_to(
-        crate::events::EventTarget::Main,
-        "download://progress",
-        json!({ "url": &title, "received": received, "total": if total == 0 { received } else { total }, "pct": 100, "done": true, "manual": true }),
-    );
 
     // 3) 取歌词并写标签（失败静默，保留官方双语译文）。B 站缓存是 fragmented MP4：
     //    lofty 无法安全写标签（可能损坏流），跳过——标题/时长由入库元数据兜底
@@ -505,8 +499,7 @@ fn download_to_dest(
         Some(t) if t.duration > 0.0 || crate::engine::has_audio_frame(&final_dest) => t,
         _ => {
             let _ = std::fs::remove_file(&final_dest);
-            return Err("下载的文件无法解析为有效音频，已删除"
-            .into());
+            return finish_err("下载的文件无法解析为有效音频，已删除".into());
         }
     };
     // 文件标签缺失时长时，用前端传入的元数据时长兜底
@@ -515,7 +508,7 @@ fn download_to_dest(
     }
     {
         let conn = core.db.lock();
-        db::upsert_track(&conn, &track);
+        db::upsert_track(&conn, &track).map_err(|e| e.to_string())?;
         // 先确保 online_tracks 存在该记录（从搜索页直接下载从未播放/收藏的曲目时也能记入下载历史）
         db::upsert_online_track(
             &conn,
@@ -535,9 +528,14 @@ fn download_to_dest(
         let norm_dir = crate::fs_util::norm_path(base_dir);
         let _ = db::add_folder(&conn, &norm_dir);
     }
-    core
-        .library_rev
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    core.bump_library_rev();
+    // 入库完成后才广播完成事件与曲库变更，确保 UI 刷新列表时已能查到该曲目
+    core.emit("library://changed", json!({ "reason": "download" }));
+    let _ = core.emit_to(
+        crate::events::EventTarget::Main,
+        "download://progress",
+        json!({ "url": &title, "received": received, "total": if total == 0 { received } else { total }, "pct": 100, "done": true, "manual": true }),
+    );
     let final_name = final_dest
         .file_name()
         .map(|s| s.to_string_lossy().into_owned())

@@ -134,6 +134,7 @@ pub struct MainWindow {
     queue: Vec<i64>,
     queue_pos: usize,
     fail_streak: u32,
+    last_engine_seq: u64,
     pending_resume: Option<(i64, u64)>,
     playing: bool,
     progress_ms: u64,
@@ -203,6 +204,12 @@ pub struct MainWindow {
     online_section: OnlineSection,
     online_tracks: Vec<OnlineTrack>,
     online_total: i64,
+    online_has_more: bool,
+    online_page: i64,
+    online_card_id: Option<String>,
+    online_req_latest: Option<u64>,
+    online_loading_more: bool,
+    preload_sig: Option<(u64, Option<i64>, usize, usize)>,
     online_loading: bool,
     online_error: Option<String>,
     online_cards: Vec<OnlineCard>,
@@ -366,8 +373,24 @@ impl MainWindow {
             .track_id
             .and_then(|id| data.tracks.iter().position(|t| t.id == id))
             .or_else(|| (!data.tracks.is_empty()).then_some(0));
-        let volume = if core.is_some() { session.volume } else { 0.75 };
-        let speed = if core.is_some() { session.speed } else { 1.0 };
+        let volume = if core.is_some() {
+            if session.volume.is_finite() {
+                session.volume.clamp(0.0, 1.0)
+            } else {
+                0.8
+            }
+        } else {
+            0.75
+        };
+        let speed = if core.is_some() {
+            if session.speed.is_finite() {
+                session.speed.clamp(0.5, 2.0)
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
         if let Some(service) = &core {
             service.set_volume_live(volume);
             let _ = service.set_speed(speed);
@@ -392,7 +415,12 @@ impl MainWindow {
             });
         let (folder_tx, folder_rx) = async_channel::unbounded();
         let core_signals = core.as_ref().map(|service| service.signals());
-        let queue: Vec<i64> = data.tracks.iter().map(|t| t.id).collect();
+        let queue: Vec<i64> = data
+            .tracks
+            .iter()
+            .filter(|t| !t.missing)
+            .map(|t| t.id)
+            .collect();
         let queue_pos = current
             .and_then(|i| data.tracks.get(i))
             .and_then(|t| queue.iter().position(|id| *id == t.id))
@@ -439,6 +467,7 @@ impl MainWindow {
             queue,
             queue_pos,
             fail_streak: 0,
+            last_engine_seq: 0,
             pending_resume,
             playing: false,
             progress_ms,
@@ -529,6 +558,12 @@ impl MainWindow {
             online_section: OnlineSection::Search,
             online_tracks: Vec::new(),
             online_total: 0,
+            online_has_more: false,
+            online_page: 1,
+            online_card_id: None,
+            online_req_latest: None,
+            online_loading_more: false,
+            preload_sig: None,
             online_loading: false,
             online_error: None,
             online_cards: Vec::new(),
@@ -716,31 +751,92 @@ impl MainWindow {
                         self.update_downloading = false;
                         self.update_error = Some(message);
                     }
-                    CoreSignal::OnlineSearch { source, tracks, total, error } => {
-                        if self.online_source == source {
-                            self.online_loading = false;
-                            self.online_error = error;
+                    CoreSignal::OnlineSearch { source, tracks, total, has_more, page, req_id, error } => {
+                        // 只接受最新一次在线列表请求的响应，丢弃乱序到达的旧查询/旧分页
+                        if self.online_req_latest != Some(req_id) {
+                            continue;
+                        }
+                        self.online_loading = false;
+                        self.online_loading_more = false;
+                        self.online_error = error.clone();
+                        if page == 0 {
+                            // 榜单卡片加载失败：仅展示错误信息，不覆盖曲目列表
+                            continue;
+                        }
+                        if error.is_none() {
+                            self.online_page = page;
+                            self.online_has_more = has_more;
+                        } else if page > 1 {
+                            // 分页失败时保持已有列表与页码，仅结束加载更多状态
+                            continue;
+                        }
+                        if page <= 1 {
                             self.online_total = total;
                             self.online_tracks = tracks;
+                        } else {
+                            if total > 0 {
+                                self.online_total = total;
+                            }
+                            let known: HashSet<String> = self
+                                .online_tracks
+                                .iter()
+                                .map(|t| t.key())
+                                .collect();
+                            for t in tracks {
+                                if !known.contains(&t.key()) {
+                                    self.online_tracks.push(t);
+                                }
+                            }
+                        }
+                        if self.online_section == OnlineSection::Recommend {
+                            self.online_total = 0;
+                            let _ = source;
                         }
                     }
-                    CoreSignal::OnlineCards { title, cards } => {
+                    CoreSignal::OnlineCards { source, title, cards, req_id } => {
+                        let _ = source;
+                        if self.online_req_latest != Some(req_id) {
+                            continue;
+                        }
+                        self.online_loading = false;
+                        self.online_error = None;
                         self.online_cards_title = title;
                         self.online_cards = cards;
                     }
                     CoreSignal::OnlinePlayStarted(key) => {
-                        log::debug!("[online] play started {key}");
-                        self.playing = true;
-                        self.progress_ms = 0;
-                        self.show_toast("在线播放已开始".into());
+                        if self.online_current.as_ref().map(|t| t.key()).as_deref()
+                            == Some(key.as_str())
+                        {
+                            log::debug!("[online] play started {key}");
+                            self.playing = true;
+                            self.progress_ms = 0;
+                            self.show_toast("在线播放已开始".into());
+                        }
+                    }
+                    CoreSignal::OnlinePlayFailed { key, message } => {
+                        if self.online_current.as_ref().map(|t| t.key()).as_deref()
+                            == Some(key.as_str())
+                        {
+                            self.online_current = None;
+                            self.online_lyrics_key = None;
+                            self.lyrics_loading = false;
+                            self.playing = self.core.as_ref().map(|c| c.is_active()).unwrap_or(false);
+                            self.show_toast(format!("在线播放失败：{message}").into());
+                        }
                     }
                     CoreSignal::OnlineDownloadStarted(key) => {
                         log::debug!("[online] download done {key}");
                         self.download_pct = 1.0;
+                        self.download_label.clear();
                         if let Some(core) = &self.core {
                             core.online_download_list();
                         }
-                        self.show_toast("下载完成".into());
+                        // 完成 toast 统一由 manual done 事件弹出，避免双弹
+                    }
+                    CoreSignal::OnlineDownloadFailed(message) => {
+                        self.download_pct = 0.0;
+                        self.download_label.clear();
+                        self.show_toast(format!("下载失败：{message}").into());
                     }
                     CoreSignal::OnlineLiked { key, liked } => {
                         if liked {
@@ -838,10 +934,22 @@ impl MainWindow {
                 if self.online_current.is_none() {
                     if let Some(id) = snapshot.state.info.id {
                         if let Some(idx) = self.data.tracks.iter().position(|t| t.id == id) {
+                            // 引擎内预载直接续播时（seq 变化），同步 UI 队列位置与歌词
+                            let track_changed = self.last_engine_seq != 0
+                                && self.last_engine_seq != snapshot.state.seq;
                             self.current = Some(idx);
+                            if let Some(qpos) = self.queue.iter().position(|qid| *qid == id) {
+                                self.queue_pos = qpos;
+                            }
+                            if track_changed {
+                                self.lyrics_for = None;
+                                self.request_lyrics(id);
+                                self.save_session();
+                            }
                         }
                     }
                 }
+                self.last_engine_seq = snapshot.state.seq;
                 self.playing = snapshot.state.playing;
                 self.progress_ms = snapshot.pos;
                 if snapshot.state.playing && snapshot.pos > 1000 && self.fail_streak > 0 {
@@ -891,6 +999,7 @@ impl MainWindow {
             self.online_qr_polled_at = Instant::now();
             self.poll_online_qr();
         }
+        self.sync_preload();
         self.update_desktop_lyrics();
         self.update_taskbar_lyrics();
         let desktop_hwnd = self.desktop_lyrics.hwnd();
@@ -957,18 +1066,42 @@ impl MainWindow {
                     }
                 }
                 CoreEvent::DownloadProgress(payload) => {
-                    if let Some(title) = payload.get("url").and_then(|v| v.as_str()) {
-                        self.download_label = title.to_string();
+                    // 仅手动下载（manual=true）驱动手动下载条；播放缓存 stream:true 不干扰
+                    let manual = payload
+                        .get("manual")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    if !manual {
+                        continue;
                     }
-                    if let Some(pct) = payload.get("pct").and_then(|v| v.as_f64()) {
-                        self.download_pct = (pct as f32 / 100.0).clamp(0.0, 1.0);
-                    }
-                    if payload.get("done").and_then(|v| v.as_bool()).unwrap_or(false) {
-                        self.download_pct = 1.0;
-                        if let Some(core) = &self.core {
-                            core.online_download_list();
+                    let done = payload.get("done").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if done {
+                        let failed = payload
+                            .get("failed")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false)
+                            || payload
+                                .get("error")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|s| !s.is_empty());
+                        if failed {
+                            self.download_pct = 0.0;
+                            self.download_label.clear();
+                        } else {
+                            self.download_pct = 1.0;
+                            self.download_label.clear();
+                            if let Some(core) = &self.core {
+                                core.online_download_list();
+                            }
+                            self.show_toast("下载完成".into());
                         }
-                        self.show_toast("下载完成".into());
+                    } else {
+                        if let Some(title) = payload.get("url").and_then(|v| v.as_str()) {
+                            self.download_label = title.to_string();
+                        }
+                        if let Some(pct) = payload.get("pct").and_then(|v| v.as_f64()) {
+                            self.download_pct = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                        }
                     }
                 }
                 CoreEvent::RecognizeTick { payload, .. } => {
@@ -982,22 +1115,40 @@ impl MainWindow {
                 CoreEvent::LibraryChanged { .. } => {
                     self.reload_library();
                 }
-                CoreEvent::PlayerTrackEnded(_) => {
-                    if !self
-                        .current_track()
-                        .map(|t| t.is_demo)
-                        .unwrap_or(true)
-                    {
-                        if self.repeat_one {
-                            if let Some(i) = self.current {
-                                self.play_index(i);
-                            }
-                        } else {
-                            self.next_track(true);
+                CoreEvent::PlayerTrackEnded(payload) => {
+                    let seq = payload.get("seq").and_then(|v| v.as_u64());
+                    if let (Some(seq), Some(core)) = (seq, &self.core) {
+                        // 丢弃过期播完事件（期间用户已手动换曲或新曲已起播）
+                        if core.play_seq() != seq {
+                            continue;
                         }
+                    }
+                    if self.online_current.is_some() {
+                        self.next_track(true);
+                    } else if self.repeat_one {
+                        if let Some(i) = self.current {
+                            if !self.play_index(i) {
+                                self.fail_streak += 1;
+                                if self.fail_streak >= 3 {
+                                    self.fail_streak = 0;
+                                    if let Some(core) = &self.core {
+                                        core.stop();
+                                    }
+                                    self.show_toast("连续播放失败，已停止".into());
+                                }
+                            }
+                        }
+                    } else {
+                        self.next_track(true);
                     }
                 }
                 CoreEvent::PlayerError(payload) => {
+                    let seq = payload.get("seq").and_then(|v| v.as_u64());
+                    if let (Some(seq), Some(core)) = (seq, &self.core) {
+                        if core.play_seq() != seq && core.is_active() {
+                            continue;
+                        }
+                    }
                     let message = payload
                         .get("message")
                         .and_then(|v| v.as_str())
@@ -1013,6 +1164,25 @@ impl MainWindow {
                             core.stop();
                         }
                         self.show_toast("连续播放失败，已停止".into());
+                    }
+                }
+                CoreEvent::Raw { topic, payload, .. }
+                    if topic == "player://download-failed" =>
+                {
+                    let seq = payload.get("seq").and_then(|v| v.as_u64());
+                    let relevant = match (seq, &self.core) {
+                        (Some(s), Some(core)) => core.play_seq() == s,
+                        _ => true,
+                    };
+                    if relevant {
+                        let err = payload
+                            .get("error")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("网络音频流下载失败");
+                        if let Some(core) = &self.core {
+                            self.playing = core.is_active();
+                        }
+                        self.show_toast(format!("在线音频加载失败：{err}").into());
                     }
                 }
                 CoreEvent::Raw { topic, payload, .. }
@@ -1051,7 +1221,13 @@ impl MainWindow {
             .or_else(|| (!self.data.tracks.is_empty()).then_some(0));
         // Preserve the user's queue ordering across library reloads; only drop
         // deleted tracks and append newly discovered ones.
-        let track_ids: HashSet<i64> = self.data.tracks.iter().map(|t| t.id).collect();
+        let track_ids: HashSet<i64> = self
+            .data
+            .tracks
+            .iter()
+            .filter(|t| !t.missing)
+            .map(|t| t.id)
+            .collect();
         let old_queue = std::mem::take(&mut self.queue);
         let mut new_queue: Vec<i64> = old_queue
             .into_iter()
@@ -1059,7 +1235,7 @@ impl MainWindow {
             .collect();
         let queued: HashSet<i64> = new_queue.iter().copied().collect();
         for track in &self.data.tracks {
-            if !queued.contains(&track.id) {
+            if !track.missing && !queued.contains(&track.id) {
                 new_queue.push(track.id);
             }
         }
@@ -1187,10 +1363,11 @@ impl MainWindow {
 
     fn handle_media(&mut self, actions: Vec<MediaAction>, cx: &mut Context<Self>) {
         let real = self.core.is_some()
-            && self
-                .current_track()
-                .map(|t| !t.is_demo)
-                .unwrap_or(false);
+            && (self.online_current.is_some()
+                || self
+                    .current_track()
+                    .map(|t| !t.is_demo)
+                    .unwrap_or(false));
         for action in actions {
             if real {
                 match action {
@@ -1256,27 +1433,45 @@ impl MainWindow {
         }
     }
 
+    fn reset_online_list_state(&mut self) {
+        self.online_card_id = None;
+        self.online_page = 1;
+        self.online_has_more = false;
+        self.online_loading_more = false;
+        self.online_loading = false;
+        self.online_total = 0;
+    }
+
     fn run_online_search(&mut self) {
+        self.reset_online_list_state();
+        self.online_section = OnlineSection::Search;
+        self.online_tracks.clear();
+        self.online_cards.clear();
+        self.online_cards_title.clear();
         let Some(core) = &self.core else {
             self.online_error = Some("演示模式不支持在线搜索".into());
+            self.online_req_latest = None;
             return;
         };
-        self.online_section = OnlineSection::Search;
         self.online_loading = true;
         self.online_error = None;
-        self.online_tracks.clear();
-        core.online_search(self.online_source, self.online_query.clone(), 0);
+        let page = core.online_search(self.online_source, self.online_query.clone(), 1);
+        self.online_req_latest = Some(page);
     }
 
     fn select_online_source(&mut self, source: OnlineSource) {
         self.online_source = source;
+        self.online_req_latest = None;
+        self.reset_online_list_state();
         self.online_tracks.clear();
         self.online_cards.clear();
         self.online_error = None;
         match self.online_section {
             OnlineSection::Charts => {
                 if let Some(core) = &self.core {
-                    core.online_toplists(source);
+                    self.online_loading = true;
+                    let req = core.online_toplists(source);
+                    self.online_req_latest = Some(req);
                 }
             }
             OnlineSection::Recommend => self.load_online_recommend(),
@@ -1290,36 +1485,134 @@ impl MainWindow {
 
     fn load_online_charts(&mut self) {
         self.online_section = OnlineSection::Charts;
-        self.online_loading = true;
+        self.reset_online_list_state();
         self.online_error = None;
+        self.online_tracks.clear();
         self.online_cards.clear();
         if let Some(core) = &self.core {
-            core.online_toplists(self.online_source);
+            self.online_loading = true;
+            let req = core.online_toplists(self.online_source);
+            self.online_req_latest = Some(req);
+        } else {
+            self.online_req_latest = None;
+            self.online_error = Some("演示模式不支持在线榜单".into());
         }
     }
 
     fn load_online_recommend(&mut self) {
         self.online_section = OnlineSection::Recommend;
-        self.online_loading = true;
+        self.reset_online_list_state();
         self.online_error = None;
         self.online_tracks.clear();
+        self.online_cards.clear();
+        self.online_req_latest = None;
         if let Some(core) = &self.core {
             if self.online_source == OnlineSource::Netease {
-                core.online_recommend();
+                self.online_loading = true;
+                let req = core.online_recommend();
+                self.online_req_latest = Some(req);
             } else {
-                self.online_loading = false;
                 self.online_error = Some("个性推荐目前仅支持网易云（需登录）".into());
             }
+        } else {
+            self.online_error = Some("演示模式不支持个性推荐".into());
         }
     }
 
     fn open_online_card(&mut self, card: OnlineCard) {
-        self.online_loading = true;
-        self.online_error = None;
+        self.reset_online_list_state();
         self.online_section = OnlineSection::Search;
         self.online_tracks.clear();
+        self.online_cards.clear();
+        self.online_cards_title = card.title.clone();
+        self.online_card_id = Some(card.id.clone());
         if let Some(core) = &self.core {
-            core.online_playlist(self.online_source, card.id, 1);
+            self.online_loading = true;
+            self.online_error = None;
+            let req = core.online_playlist(self.online_source, card.id, 1);
+            self.online_req_latest = Some(req);
+        } else {
+            self.online_req_latest = None;
+            self.online_error = Some("演示模式不支持在线榜单曲目".into());
+        }
+    }
+
+    fn load_more_online(&mut self) {
+        if self.online_section != OnlineSection::Search
+            || self.online_loading
+            || self.online_loading_more
+            || !self.online_has_more
+        {
+            return;
+        }
+        let next_page = self.online_page.saturating_add(1);
+        if let Some(core) = &self.core {
+            self.online_loading_more = true;
+            self.online_error = None;
+            let req = if let Some(card_id) = &self.online_card_id {
+                core.online_playlist(self.online_source, card_id.clone(), next_page)
+            } else if !self.online_query.trim().is_empty() {
+                core.online_search(self.online_source, self.online_query.clone(), next_page)
+            } else {
+                self.online_loading_more = false;
+                return;
+            };
+            self.online_req_latest = Some(req);
+        }
+    }
+
+    fn sync_preload(&mut self) {
+        let target: Option<(i64, usize)> = (|| {
+            if self.core.is_none() || self.online_current.is_some() || self.repeat_one {
+                return None;
+            }
+            let len = self.queue.len();
+            if len == 0 {
+                return None;
+            }
+            let pos = self.queue_pos.min(len - 1);
+            let next_pos = if self.shuffle {
+                if self.shuffle_order.len() != len {
+                    return None;
+                }
+                let cur = self
+                    .shuffle_order
+                    .iter()
+                    .position(|&i| i == pos)
+                    .unwrap_or(0);
+                if cur + 1 < len {
+                    Some(self.shuffle_order[cur + 1])
+                } else if self.repeat {
+                    Some(self.shuffle_order[0])
+                } else {
+                    None
+                }
+            } else if pos + 1 < len {
+                Some(pos + 1)
+            } else if self.repeat {
+                Some(0)
+            } else {
+                None
+            }?;
+            let id = *self.queue.get(next_pos)?;
+            if self.data.tracks.iter().any(|t| t.id == id && !t.missing) {
+                Some((id, next_pos))
+            } else {
+                None
+            }
+        })();
+        let seq = self.core.as_ref().map(|c| c.play_seq()).unwrap_or(0);
+        let sig = (
+            seq,
+            target.map(|t| t.0),
+            target.map(|t| t.1).unwrap_or(usize::MAX),
+            self.queue.len(),
+        );
+        if self.preload_sig != Some(sig) {
+            self.preload_sig = Some(sig);
+            if let Some(core) = &self.core {
+                core.set_preload_track(target.map(|t| t.0), target.map(|t| t.1));
+            }
         }
     }
 
@@ -1470,42 +1763,81 @@ impl MainWindow {
         self.push_media_update();
     }
 
-    fn play_id(&mut self, id: i64) {
+    fn play_id(&mut self, id: i64) -> bool {
         if let Some(index) = self.data.tracks.iter().position(|t| t.id == id) {
-            self.play_index(index);
+            return self.play_index(index);
         }
+        false
     }
 
-    fn play_queue_pos(&mut self, pos: usize) {
+    fn play_queue_pos(&mut self, pos: usize) -> bool {
         if let Some(id) = self.queue.get(pos).copied() {
             self.queue_pos = pos;
-            self.play_id(id);
+            return self.play_id(id);
         }
+        false
     }
 
     fn next_track(&mut self, auto: bool) {
-        if self.online_current.is_some() {
-            if let Some(core) = &self.core {
-                core.stop();
-            }
-            self.playing = false;
-            self.show_toast("在线单曲播放暂不支持自动切歌".into());
-            return;
-        }
         if !auto {
             if let Some(id) = self.up_next.take() {
                 self.play_id(id);
                 return;
             }
         }
+        if self.online_current.is_some() {
+            if auto && self.repeat_one {
+                if let Some(cur) = self.online_current.clone() {
+                    self.play_online(cur);
+                }
+                return;
+            }
+            let cur_key = self.online_current.as_ref().map(|t| t.key());
+            let pos = self
+                .online_tracks
+                .iter()
+                .position(|t| Some(t.key()) == cur_key);
+            let len = self.online_tracks.len();
+            let next_idx = match pos {
+                Some(p) if p + 1 < len => Some(p + 1),
+                _ if self.repeat && len > 0 => Some(0),
+                _ => None,
+            };
+            if let Some(idx) = next_idx {
+                let track = self.online_tracks[idx].clone();
+                self.play_online(track);
+            } else {
+                if let Some(core) = &self.core {
+                    core.stop();
+                }
+                self.playing = false;
+                self.progress_ms = 0;
+            }
+            return;
+        }
         if auto && self.repeat_one {
             if let Some(i) = self.current {
-                self.play_index(i);
+                if !self.play_index(i) {
+                    self.fail_streak += 1;
+                    if self.fail_streak >= 3 {
+                        self.fail_streak = 0;
+                        if let Some(core) = &self.core {
+                            core.stop();
+                        }
+                        self.show_toast("连续播放失败，已停止".into());
+                    }
+                }
             }
             return;
         }
         if self.queue.is_empty() {
-            self.queue = self.data.tracks.iter().map(|t| t.id).collect();
+            self.queue = self
+                .data
+                .tracks
+                .iter()
+                .filter(|t| !t.missing)
+                .map(|t| t.id)
+                .collect();
             self.queue_pos = 0;
         }
         let len = self.queue.len();
@@ -1559,12 +1891,43 @@ impl MainWindow {
             }
             return;
         };
-        self.play_queue_pos(next);
+        if !self.play_queue_pos(next) && auto {
+            self.fail_streak += 1;
+            if self.fail_streak < 3 {
+                self.next_track(true);
+            } else {
+                self.fail_streak = 0;
+                self.playing = false;
+                if let Some(core) = &self.core {
+                    core.stop();
+                }
+                self.show_toast("连续播放失败，已停止".into());
+            }
+        }
     }
 
     fn prev_track(&mut self) {
         if self.online_current.is_some() {
-            self.show_toast("在线单曲播放暂不支持上一首".into());
+            let cur_key = self.online_current.as_ref().map(|t| t.key());
+            let pos = self
+                .online_tracks
+                .iter()
+                .position(|t| Some(t.key()) == cur_key);
+            let target = pos.and_then(|p| {
+                if p > 0 {
+                    Some(p - 1)
+                } else if self.repeat && !self.online_tracks.is_empty() {
+                    Some(self.online_tracks.len() - 1)
+                } else {
+                    None
+                }
+            });
+            if let Some(idx) = target {
+                let track = self.online_tracks[idx].clone();
+                self.play_online(track);
+            } else if let Some(core) = &self.core {
+                let _ = core.seek(0);
+            }
             return;
         }
         let len = self.queue.len();
@@ -1582,10 +1945,14 @@ impl MainWindow {
         self.play_queue_pos(prev);
     }
 
-    fn play_index(&mut self, index: usize) {
+    fn play_index(&mut self, index: usize) -> bool {
         log::debug!("[ui] play_index {index}");
         if index >= self.data.tracks.len() {
-            return;
+            return false;
+        }
+        if self.data.tracks[index].missing {
+            self.show_toast("文件已缺失，无法播放".into());
+            return false;
         }
         let id = self.data.tracks[index].id;
         let demo = self.data.tracks[index].is_demo;
@@ -1600,7 +1967,7 @@ impl MainWindow {
             self.queue = self
                 .filtered_indices()
                 .iter()
-                .filter_map(|i| self.data.tracks.get(*i).map(|t| t.id))
+                .filter_map(|i| self.data.tracks.get(*i).filter(|t| !t.missing).map(|t| t.id))
                 .collect();
             self.queue_pos = self
                 .queue
@@ -1622,12 +1989,12 @@ impl MainWindow {
         if demo {
             self.playing = true;
             self.push_media_update();
-            return;
+            return true;
         }
         self.request_lyrics(id);
         let Some(core) = &self.core else {
             self.playing = false;
-            return;
+            return false;
         };
         match core.play_track(id) {
             Ok(()) => {
@@ -1640,10 +2007,12 @@ impl MainWindow {
                 self.fade_remaining = 5;
                 core.set_volume_live(0.0);
                 self.save_session();
+                true
             }
             Err(e) => {
                 self.playing = false;
                 self.show_toast(format!("播放失败：{e}").into());
+                false
             }
         }
     }
@@ -1843,6 +2212,18 @@ impl MainWindow {
 
     fn set_sleep(&mut self, minutes: u64) {
         self.sleep_menu_open = false;
+        if let Some(core) = &self.core {
+            if minutes == 0 {
+                core.set_sleep_deadline(0);
+            } else {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let target_ms = now_ms.saturating_add(minutes.saturating_mul(60_000));
+                core.set_sleep_deadline(target_ms);
+            }
+        }
         if minutes == 0 {
             self.sleep_deadline = None;
             self.show_toast("睡眠定时已取消".into());
@@ -4197,6 +4578,42 @@ impl MainWindow {
                     }),
             )
             .child(body)
+            .when(
+                self.online_section == OnlineSection::Search && self.online_has_more,
+                |this| {
+                    let label = if self.online_loading_more {
+                        "加载中…"
+                    } else {
+                        "加载更多"
+                    };
+                    this.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .pt(px(8.0))
+                            .child(
+                                div()
+                                    .id("online-load-more")
+                                    .cursor_pointer()
+                                    .px(px(16.0))
+                                    .py(px(6.0))
+                                    .rounded(t.r_sm())
+                                    .bg(t.bg_elevated)
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_size(px(12.0))
+                                    .text_color(t.accent)
+                                    .hover(|s| s.bg(t.bg_hover))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.load_more_online();
+                                        cx.notify();
+                                    }))
+                                    .child(label),
+                            ),
+                    )
+                },
+            )
             .into_any_element()
     }
 
