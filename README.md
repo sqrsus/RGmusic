@@ -6,8 +6,6 @@
 
 ## ✨ 功能特性
 
-![RGmusic 核心功能全景图](docs/images/features-overview-zh.png)
-
 | 模块 | 核心亮点 |
 | --- | --- |
 | **纯 Rust 播放引擎** | `symphonia` 无 FFmpeg 全格式解码（MP3 / FLAC / WAV / OGG / M4A / AAC / ALAC / B 站 DASH fMP4）、全格式 `O(1)` 瞬时定位、本地预载无缝切歌、10 段 EQ + 防削波 + WSOLA 变速不变调、**B 站实时响度均衡**、设备热切换与 **Windows WASAPI 独占直通** |
