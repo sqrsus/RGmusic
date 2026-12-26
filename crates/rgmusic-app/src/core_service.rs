@@ -345,6 +345,12 @@ impl CoreService {
         &self.app_data
     }
 
+    /// Release unused SQLite page-cache pages back to the OS (best effort, non-fatal).
+    pub fn shrink_sqlite_cache(&self) {
+        let conn = self.core.db.lock();
+        let _ = conn.execute_batch("PRAGMA shrink_memory;");
+    }
+
     pub fn signals(&self) -> Receiver<CoreSignal> {
         self.signal_rx.clone()
     }

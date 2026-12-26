@@ -4,6 +4,7 @@
 
 mod actions;
 mod assets;
+mod bounded_image_cache;
 mod core_service;
 mod demo;
 mod desktop_lyrics;

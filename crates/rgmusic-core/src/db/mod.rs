@@ -18,8 +18,10 @@ const SCHEMA: &str = r#"
 PRAGMA journal_mode = WAL;
 -- WAL 模式的推荐档位：掉电最多丢最后一次事务、不损坏库；写提交不再逐条 fsync
 PRAGMA synchronous = NORMAL;
-PRAGMA temp_store = MEMORY;
-PRAGMA cache_size = -16000;
+-- 临时排序/去重落系统临时文件（由 OS 页缓存托管，内存紧张可自动回收），避免超大曲库 ORDER BY 常驻进程堆
+PRAGMA temp_store = FILE;
+-- 单连接页缓存上限 8 MB（原 16 MB），暂停空闲时通过 PRAGMA shrink_memory 主动释放闲置页
+PRAGMA cache_size = -8000;
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL

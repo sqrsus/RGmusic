@@ -64,9 +64,35 @@ pub fn sheep_waves() -> &'static [u8] {
     include_bytes!("../assets/sheep/waves.svg")
 }
 
-/// A compact preview thumbnail for the skin picker: reuse the full artwork for
-/// now, decoded through the shared bounded texture cache.
+/// True 320x200 preview thumbnails (~250 KB decoded RGBA each instead of ~4 MB per
+/// 1280x800 wallpaper), so all 15 picker tiles together stay under 4 MB decoded.
+pub fn skin_thumb_art(skin: Skin) -> (&'static [u8], ImageFormat) {
+    let bytes: &'static [u8] = match skin {
+        Skin::Starry => &include_bytes!("../assets/skins/thumbs/starry.jpg")[..],
+        Skin::Aurora => &include_bytes!("../assets/skins/thumbs/aurora.jpg")[..],
+        Skin::Sunset => &include_bytes!("../assets/skins/thumbs/sunset.jpg")[..],
+        Skin::Ink => &include_bytes!("../assets/skins/thumbs/ink.jpg")[..],
+        Skin::Neon => &include_bytes!("../assets/skins/thumbs/neon.jpg")[..],
+        Skin::Forest => &include_bytes!("../assets/skins/thumbs/forest.jpg")[..],
+        Skin::Snow => &include_bytes!("../assets/skins/thumbs/snow.jpg")[..],
+        Skin::Desert => &include_bytes!("../assets/skins/thumbs/desert.jpg")[..],
+        Skin::Sakura => &include_bytes!("../assets/skins/thumbs/sakura.jpg")[..],
+        Skin::Abyss => &include_bytes!("../assets/skins/thumbs/abyss.jpg")[..],
+        Skin::Wheat => &include_bytes!("../assets/skins/thumbs/wheat.jpg")[..],
+        Skin::Firefly => &include_bytes!("../assets/skins/thumbs/firefly.jpg")[..],
+        Skin::Vinyl => &include_bytes!("../assets/skins/thumbs/vinyl.jpg")[..],
+        Skin::XmasNight => &include_bytes!("../assets/skins/thumbs/xmas-night.jpg")[..],
+        Skin::XmasHearth => &include_bytes!("../assets/skins/thumbs/xmas-hearth.jpg")[..],
+    };
+    (bytes, ImageFormat::Jpeg)
+}
+
 pub fn skin_thumb_key(skin: Skin) -> String {
+    format!("skin-thumb:{}", skin.key())
+}
+
+/// Full-resolution wallpaper cache key (distinct from the picker thumbnail key).
+pub fn skin_art_key(skin: Skin) -> String {
     format!("skin:{}", skin.key())
 }
 

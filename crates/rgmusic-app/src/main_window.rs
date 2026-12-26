@@ -37,6 +37,7 @@ fn window_hwnd(window: &Window) -> isize {
 }
 
 use crate::actions::*;
+use crate::bounded_image_cache::BoundedImageCache;
 use crate::assets;
 use crate::core_service::{CoreService, CoreSignal};
 use crate::desktop_lyrics::{self, DesktopLyricsShared, DesktopLyricsView};
@@ -238,6 +239,12 @@ pub struct MainWindow {
     cache_files: u64,
     session_saved_at: Instant,
     textures: Arc<TextureCache>,
+    cover_cache: Entity<BoundedImageCache>,
+    data_rev: u64,
+    filter_cache: std::cell::RefCell<Option<((Nav, String, SortMode, u64), std::rc::Rc<Vec<usize>>)>>,
+    last_db_shrink: Instant,
+    custom_bg_img: Option<(String, Arc<Image>)>,
+    active_bg: Option<(String, Arc<Image>)>,
     skin_opacity: u8,
     fx_enabled: bool,
     custom_skin: Option<String>,
@@ -602,6 +609,12 @@ impl MainWindow {
             cache_files: 0,
             session_saved_at: Instant::now(),
             textures: Arc::new(TextureCache::default()),
+            cover_cache: BoundedImageCache::new_entity(cx, 64 * 1024 * 1024, 800),
+            data_rev: 0,
+            filter_cache: std::cell::RefCell::new(None),
+            last_db_shrink: Instant::now(),
+            custom_bg_img: None,
+            active_bg: None,
             skin_opacity: appearance.skin_opacity,
             fx_enabled: appearance.fx_enabled,
             custom_skin: appearance.custom_skin.filter(|p| std::path::Path::new(p).is_file()),
@@ -626,6 +639,7 @@ impl MainWindow {
         }
         if let Some(core) = &this.core {
             core.load_settings();
+            rgmusic_core::library::migrate_cover_thumbs(core.app_data());
         }
         this
     }
@@ -654,11 +668,14 @@ impl MainWindow {
                 media.push(action);
             }
             let result = this.update(cx, |this, cx| {
+                let had_input = !tray.is_empty() || !hotkeys.is_empty() || !media.is_empty();
                 this.handle_tray(tray, cx);
                 this.handle_hotkeys(hotkeys, cx);
                 this.handle_media(media, cx);
-                this.tick();
-                cx.notify();
+                let dirty = this.tick();
+                if had_input || dirty || this.playing || this.sleep_menu_open || this.queue_open {
+                    cx.notify();
+                }
             });
             if result.is_err() {
                 return;
@@ -666,8 +683,10 @@ impl MainWindow {
         }
     }
 
-    fn tick(&mut self) {
+    fn tick(&mut self) -> bool {
+        let mut dirty = false;
         if self.fade_remaining > 0 {
+            dirty = true;
             self.fade_remaining -= 1;
             let level = if self.fade_remaining == 0 {
                 self.fade_target
@@ -680,11 +699,13 @@ impl MainWindow {
         }
         if let Some((_, at)) = &self.toast {
             if at.elapsed() > Duration::from_secs(3) {
+                dirty = true;
                 self.toast = None;
             }
         }
         if let Some(deadline) = self.sleep_deadline {
             if Instant::now() >= deadline {
+                dirty = true;
                 self.sleep_deadline = None;
                 self.playing = false;
                 if let Some(core) = &self.core {
@@ -694,6 +715,7 @@ impl MainWindow {
             }
         }
         while let Ok(path) = self.folder_rx.try_recv() {
+            dirty = true;
             if let Some(core) = &self.core {
                 match core.add_folder(&path.to_string_lossy()) {
                     Ok(true) => {
@@ -714,6 +736,9 @@ impl MainWindow {
             .as_ref()
             .map(|core| core.drain_events())
             .unwrap_or_default();
+        if !events.is_empty() {
+            dirty = true;
+        }
         self.process_core_events(events);
         if let Some(spectrum) = self.core.as_ref().and_then(|core| core.latest_spectrum()) {
             self.spectrum = spectrum;
@@ -721,12 +746,14 @@ impl MainWindow {
         let signals = self.core_signals.clone();
         if let Some(rx) = signals {
             while let Ok(signal) = rx.try_recv() {
+                dirty = true;
                 match signal {
                     CoreSignal::TagUpdated(meta) => {
                         if let Some(idx) = self.data.tracks.iter().position(|t| t.id == meta.id) {
                             self.data.tracks[idx].title = meta.title.clone().into();
                             self.data.tracks[idx].artist = meta.artist.clone().into();
                             self.data.tracks[idx].album = meta.album.clone().into();
+                            self.data_rev += 1;
                         }
                         self.show_toast("标签已更新".into());
                     }
@@ -966,9 +993,15 @@ impl MainWindow {
                         }
                     }
                 }
+                if snapshot.state.seq != self.last_engine_seq || snapshot.state.playing != self.playing {
+                    dirty = true;
+                }
                 self.last_engine_seq = snapshot.state.seq;
                 self.playing = snapshot.state.playing;
-                self.progress_ms = snapshot.pos;
+                if snapshot.pos != self.progress_ms {
+                    dirty = true;
+                    self.progress_ms = snapshot.pos;
+                }
                 if snapshot.state.playing && snapshot.pos > 1000 && self.fail_streak > 0 {
                     self.fail_streak = 0;
                 }
@@ -990,7 +1023,7 @@ impl MainWindow {
                 self.progress_ms = self.progress_ms.saturating_add(200);
                 if self.progress_ms >= dur {
                     self.next_track(true);
-                    return;
+                    return true;
                 }
                 self.media_tick += 1;
                 if self.media_tick >= 5 {
@@ -1004,10 +1037,12 @@ impl MainWindow {
         }
         if self.nav == Nav::Online && !self.online_bootstrapped {
             self.online_bootstrapped = true;
+            dirty = true;
             self.load_online_charts();
         }
         if self.nav == Nav::Downloads && !self.downloads_loaded {
             self.downloads_loaded = true;
+            dirty = true;
             if let Some(core) = &self.core {
                 core.online_download_list();
             }
@@ -1048,6 +1083,13 @@ impl MainWindow {
             self.session_saved_at = Instant::now();
             self.save_session();
         }
+        if !self.playing && self.last_db_shrink.elapsed() >= Duration::from_secs(120) {
+            self.last_db_shrink = Instant::now();
+            if let Some(core) = &self.core {
+                core.shrink_sqlite_cache();
+            }
+        }
+        dirty
     }
 
     fn process_core_events(&mut self, events: Vec<Arc<CoreEvent>>) {
@@ -1233,6 +1275,7 @@ impl MainWindow {
             })
             .collect();
         self.data = from_tracks(tracks, playlists);
+        self.data_rev += 1;
         self.current = current_id
             .and_then(|id| self.data.tracks.iter().position(|t| t.id == id))
             .or_else(|| (!self.data.tracks.is_empty()).then_some(0));
@@ -2003,6 +2046,7 @@ impl MainWindow {
         self.progress_ms = 0;
         self.context_menu = None;
         self.data.tracks[index].last_played = now_secs();
+        self.data_rev += 1;
         if demo {
             self.playing = true;
             self.push_media_update();
@@ -2485,23 +2529,32 @@ impl MainWindow {
         image
     }
 
-    fn background_image(&self) -> Option<(Arc<Image>, f32)> {
-        if let Some(path) = &self.custom_skin {
-            if let Ok(bytes) = std::fs::read(path) {
+    fn background_image(&mut self) -> Option<(String, Arc<Image>, f32)> {
+        if let Some(path) = self.custom_skin.clone() {
+            let key = format!("custom:{path}");
+            if let Some((cached_key, image)) = &self.custom_bg_img {
+                if cached_key == &key {
+                    return Some((cached_key.clone(), image.clone(), 1.0));
+                }
+            }
+            if let Ok(bytes) = std::fs::read(&path) {
                 let format = match path.rsplit('.').next().map(|s| s.to_ascii_lowercase()).as_deref() {
                     Some("png") => ImageFormat::Png,
                     Some("jpg") | Some("jpeg") => ImageFormat::Jpeg,
                     Some("bmp") => ImageFormat::Bmp,
                     _ => ImageFormat::Webp,
                 };
-                let image = self.cached_image(&format!("custom:{path}"), format, &bytes);
-                return Some((image, 1.0));
+                let image = self.cached_image(&key, format, &bytes);
+                self.custom_bg_img = Some((key.clone(), image.clone()));
+                return Some((key, image, 1.0));
             }
         }
+        self.custom_bg_img = None;
         let skin = self.theme.skin?;
         let (bytes, format) = assets::skin_art(skin);
-        let image = self.cached_image(&assets::skin_thumb_key(skin), format, bytes);
-        Some((image, self.skin_opacity as f32 / 100.0))
+        let key = assets::skin_art_key(skin);
+        let image = self.cached_image(&key, format, bytes);
+        Some((key, image, self.skin_opacity as f32 / 100.0))
     }
 
     fn apply_eq_preset(&mut self, preset: usize) {
@@ -2554,6 +2607,7 @@ impl MainWindow {
                             track_ids,
                         })
                         .collect();
+                    self.data_rev += 1;
                     self.new_playlist_open = false;
                     self.nav = Nav::Playlist(id);
                     self.show_toast(format!("已创建歌单「{name}」").into());
@@ -2576,6 +2630,7 @@ impl MainWindow {
                 count: 0,
                 track_ids: Vec::new(),
             });
+            self.data_rev += 1;
             self.new_playlist_open = false;
             self.nav = Nav::Playlist(id);
             self.show_toast(format!("已创建歌单「{name}」（演示数据）").into());
@@ -2674,6 +2729,7 @@ impl MainWindow {
                 track.liked = liked;
             }
         }
+        self.data_rev += 1;
         self.show_toast(
             format!(
                 "已{}喜欢 {} 首",
@@ -2690,6 +2746,7 @@ impl MainWindow {
         let track = &mut self.data.tracks[index];
         track.liked = !track.liked;
         let (id, liked, demo) = (track.id, track.liked, track.is_demo);
+        self.data_rev += 1;
         if !demo {
             if let Some(core) = &self.core {
                 core.like_track(id, liked);
@@ -2762,15 +2819,46 @@ impl MainWindow {
         }
     }
 
-    fn filtered_indices(&self) -> Vec<usize> {
+    fn filtered_indices(&self) -> std::rc::Rc<Vec<usize>> {
+        let key = (self.nav, self.query.clone(), self.sort, self.data_rev);
+        if let Some((cached_key, cached)) = self.filter_cache.borrow().as_ref() {
+            if cached_key == &key {
+                return cached.clone();
+            }
+        }
+        let computed = std::rc::Rc::new(self.compute_filtered_indices());
+        *self.filter_cache.borrow_mut() = Some((key, computed.clone()));
+        computed
+    }
+
+    fn compute_filtered_indices(&self) -> Vec<usize> {
+        enum PlaylistMatch<'a> {
+            Slice(&'a [i64]),
+            Set(std::collections::HashSet<i64>),
+        }
+        impl PlaylistMatch<'_> {
+            fn contains(&self, id: i64) -> bool {
+                match self {
+                    Self::Slice(ids) => ids.contains(&id),
+                    Self::Set(set) => set.contains(&id),
+                }
+            }
+        }
+
         let q = self.query.trim().to_lowercase();
-        let playlist_ids = match self.nav {
+        let playlist_match = match self.nav {
             Nav::Playlist(id) => self
                 .data
                 .playlists
                 .iter()
                 .find(|p| p.id == id)
-                .map(|p| p.track_ids.clone()),
+                .map(|p| {
+                    if p.track_ids.len() > 128 {
+                        PlaylistMatch::Set(p.track_ids.iter().copied().collect())
+                    } else {
+                        PlaylistMatch::Slice(p.track_ids.as_slice())
+                    }
+                }),
             _ => None,
         };
         let mut indices: Vec<usize> = self
@@ -2784,9 +2872,9 @@ impl MainWindow {
                     | Nav::Recognize | Nav::Downloads | Nav::Settings => !t.missing,
                     Nav::Favorites => t.liked,
                     Nav::Recent => t.last_played > 0,
-                    Nav::Playlist(_) => playlist_ids
+                    Nav::Playlist(_) => playlist_match
                         .as_ref()
-                        .map(|ids| ids.contains(&t.id))
+                        .map(|m| m.contains(t.id))
                         .unwrap_or(true),
                 };
                 nav_ok
@@ -2806,18 +2894,10 @@ impl MainWindow {
         }
         match self.sort {
             SortMode::Default => {}
-            SortMode::Title => indices.sort_by(|a, b| {
-                self.data.tracks[*a]
-                    .title
-                    .to_lowercase()
-                    .cmp(&self.data.tracks[*b].title.to_lowercase())
-            }),
-            SortMode::Artist => indices.sort_by(|a, b| {
-                self.data.tracks[*a]
-                    .artist
-                    .to_lowercase()
-                    .cmp(&self.data.tracks[*b].artist.to_lowercase())
-            }),
+            SortMode::Title => indices
+                .sort_by_cached_key(|i| self.data.tracks[*i].title.to_lowercase()),
+            SortMode::Artist => indices
+                .sort_by_cached_key(|i| self.data.tracks[*i].artist.to_lowercase()),
             SortMode::Duration => indices.sort_by_key(|i| self.data.tracks[*i].duration_ms),
         }
         indices
@@ -2910,10 +2990,19 @@ impl MainWindow {
         (sum / self.spectrum.len().min(24) as f32).clamp(0.0, 1.0)
     }
 
-    fn render_background_art(&self) -> AnyElement {
-        let Some((image, opacity)) = self.background_image() else {
+    fn render_background_art(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((key, image, opacity)) = self.background_image() else {
+            if let Some((_, old_image)) = self.active_bg.take() {
+                ImageSource::Image(old_image).remove_asset(cx);
+            }
             return div().into_any_element();
         };
+        if let Some((old_key, old_image)) = self.active_bg.as_ref() {
+            if old_key != &key {
+                ImageSource::Image(old_image.clone()).remove_asset(cx);
+            }
+        }
+        self.active_bg = Some((key, image.clone()));
         let t = self.theme;
         div()
             .absolute()
@@ -4146,7 +4235,7 @@ impl MainWindow {
                             .flex_shrink_0()
                             .rounded(px(8.0))
                             .overflow_hidden()
-                            .child(img(path).size(px(34.0)).object_fit(ObjectFit::Cover))
+                            .child(img(cover_thumb_path(&path)).size(px(34.0)).image_cache(&self.cover_cache).object_fit(ObjectFit::Cover))
                             .into_any_element()
                     } else {
                         div()
@@ -4639,7 +4728,7 @@ impl MainWindow {
                                             .border_1()
                                             .border_color(if t.is_skeuo() { t.border_strong } else { t.border })
                                             .shadow_lg()
-                                            .child(img(path).size(px(240.0)).object_fit(ObjectFit::Cover))
+                                            .child(img(path).size(px(240.0)).image_cache(&self.cover_cache).object_fit(ObjectFit::Cover))
                                             .into_any_element()
                                     } else {
                                         let fallback: AnyElement = if t.is_sheep() {
@@ -5499,7 +5588,7 @@ impl MainWindow {
                                         div()
                                             .size(px(240.0))
                                             .bg(t.bg_elevated)
-                                            .child(img(path.clone()).size(px(240.0)))
+                                            .child(img(path.clone()).size(px(240.0)).image_cache(&self.cover_cache))
                                             .into_any_element()
                                     } else {
                                         div()
@@ -5752,7 +5841,7 @@ impl MainWindow {
                                 let skin = *skin;
                                 let (from, to) = skin.colors();
                                 let active = self.theme.skin == Some(skin);
-                                let (bytes, format) = assets::skin_art(skin);
+                                let (bytes, format) = assets::skin_thumb_art(skin);
                                 let image = self.cached_image(&assets::skin_thumb_key(skin), format, bytes);
                                 div()
                                     .id(SharedString::from(format!("skin-{}", skin.key())))
@@ -6319,7 +6408,7 @@ impl MainWindow {
                 .size(px(44.0))
                 .rounded(px(10.0))
                 .overflow_hidden()
-                .child(img(path).size(px(44.0)).object_fit(ObjectFit::Cover))
+                .child(img(cover_thumb_path(&path)).size(px(44.0)).image_cache(&self.cover_cache).object_fit(ObjectFit::Cover))
                 .into_any_element()
         } else {
             div()
@@ -6871,7 +6960,7 @@ impl MainWindow {
             let skin = skin;
             let (from, to) = skin.colors();
             let active = self.theme.skin == Some(skin) && self.custom_skin.is_none();
-            let (bytes, format) = assets::skin_art(skin);
+            let (bytes, format) = assets::skin_thumb_art(skin);
             let image = self.cached_image(&assets::skin_thumb_key(skin), format, bytes);
             skin_tiles.push(
                 div()
@@ -8077,6 +8166,29 @@ fn format_time(ms: u64) -> String {
 }
 
 /// Lucide SVG icon using GPUI's alpha-mask tinting (inherits parent `text_color`).
+/// Map a cached 600px cover JPEG to its pre-generated 160px `_s.jpg` thumbnail
+/// when present, falling back to the original path so playback/big views are unaffected.
+fn cover_thumb_path(cover: impl AsRef<std::path::Path>) -> std::path::PathBuf {
+    let p = cover.as_ref();
+    let candidate = p
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".jpg") && !lower.ends_with("_s.jpg")
+        })
+        .unwrap_or(false);
+    if candidate {
+        if let (Some(stem), Some(parent)) = (p.file_stem(), p.parent()) {
+            let small = parent.join(format!("{}_s.jpg", stem.to_string_lossy()));
+            if small.is_file() {
+                return small;
+            }
+        }
+    }
+    p.to_path_buf()
+}
+
 fn icon_svg(name: &str, size: f32, color: gpui::Rgba) -> AnyElement {
     svg().data(assets::icon(name)).size(px(size)).text_color(color).into_any_element()
 }
@@ -8165,7 +8277,7 @@ impl MainWindow {
                             .size(px(72.0))
                             .rounded(t.r_sm())
                             .overflow_hidden()
-                            .child(img(path).size(px(72.0)).object_fit(ObjectFit::Cover))
+                            .child(img(cover_thumb_path(&path)).size(px(72.0)).image_cache(&self.cover_cache).object_fit(ObjectFit::Cover))
                             .into_any_element()
                     } else {
                         div()
@@ -8268,7 +8380,7 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_quit))
-            .child(self.render_background_art())
+            .child(self.render_background_art(cx))
             .child(self.render_visual_fx())
             // Original root shell: h-3 (12px) top drag spacer, then flex-1 row [Sidebar + main].
             // Titlebar and floating PlayerBar are absolute overlays outside layout flow.
