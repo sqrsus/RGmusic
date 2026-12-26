@@ -145,11 +145,15 @@ fn main() {
 
     log::info!("[boot] instance ok");
     let (tray_tx, tray_rx) = unbounded();
-    let tray = match TrayService::start(tray_tx) {
-        Ok(tray) => Some(tray),
-        Err(err) => {
-            log::warn!("[tray] {err}");
-            None
+    let tray = if std::env::var_os("RGMUSIC_DISABLE_TRAY").is_some() {
+        None
+    } else {
+        match TrayService::start(tray_tx) {
+            Ok(tray) => Some(tray),
+            Err(err) => {
+                log::warn!("[tray] {err}");
+                None
+            }
         }
     };
 

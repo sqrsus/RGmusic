@@ -425,6 +425,8 @@ impl Theme {
         }
     }
 
+    /// Original RustMusic v1.0.0 Standard palette (`themes/standard.css` tokens
+    /// plus the default `amber` accent from `theme.ts`).
     fn standard_palette(kind: ThemeKind) -> Self {
         match kind {
             ThemeKind::Light => Self {
@@ -432,46 +434,46 @@ impl Theme {
                 style: ThemeStyle::Standard,
                 skin: None,
                 accent_custom: None,
-                bg: rgb(0xf4f5f7),
-                bg_soft: rgb(0xeef0f3),
-                bg_elevated: rgb(0xffffff),
-                bg_sidebar: rgb(0xfafbfc),
-                bg_player: rgb(0xffffff),
-                bg_hover: rgb(0xeef1f5),
-                bg_active: rgb(0xe9eefc),
-                border: rgb(0xe3e6ea),
-                border_strong: rgb(0xd3d8de),
-                text: rgb(0x1d2129),
-                text_secondary: rgb(0x626a75),
-                text_muted: rgb(0x9aa1ab),
-                accent: rgb(0x3b82f6),
-                accent_soft: rgb(0xdbeafe),
+                bg: rgb(0xeef1f7),
+                bg_soft: rgba(0x2b35460e),
+                bg_elevated: rgba(0xeef1f7f5),
+                bg_sidebar: rgba(0x00000000),
+                bg_player: rgba(0xeef1f7e0),
+                bg_hover: rgba(0x2b35460b),
+                bg_active: rgba(0xf0a24a24),
+                border: rgba(0x2b35461a),
+                border_strong: rgba(0x2b354626),
+                text: rgb(0x2b3546),
+                text_secondary: rgb(0x5d6a7e),
+                text_muted: rgb(0x8d99ab),
+                accent: rgb(0xf0a24a),
+                accent_soft: rgba(0xf0a24a59),
                 accent_text: rgb(0xffffff),
                 success: rgb(0x22a06b),
-                danger: rgb(0xe5484d),
+                danger: rgb(0xe0533f),
             },
             ThemeKind::Dark => Self {
                 kind,
                 style: ThemeStyle::Standard,
                 skin: None,
                 accent_custom: None,
-                bg: rgb(0x15171b),
-                bg_soft: rgb(0x1b1e24),
-                bg_elevated: rgb(0x23262d),
-                bg_sidebar: rgb(0x191c21),
-                bg_player: rgb(0x1e2127),
-                bg_hover: rgba(0xffffff0a),
-                bg_active: rgb(0x2b3b57),
-                border: rgb(0x2c3038),
-                border_strong: rgb(0x3a3f49),
-                text: rgb(0xf2f4f7),
-                text_secondary: rgb(0xaeb5c0),
-                text_muted: rgb(0x7a828e),
-                accent: rgb(0x60a5fa),
-                accent_soft: rgb(0x1e3a5f),
-                accent_text: rgb(0x0b1220),
+                bg: rgb(0x0f0c09),
+                bg_soft: rgba(0xf3ede30d),
+                bg_elevated: rgba(0x1a1510b8),
+                bg_sidebar: rgba(0x00000000),
+                bg_player: rgba(0x0f0c09d1),
+                bg_hover: rgba(0xf3ede30b),
+                bg_active: rgba(0xf0a24a24),
+                border: rgba(0xf3e9d817),
+                border_strong: rgba(0xf3e9d826),
+                text: rgb(0xf3ede3),
+                text_secondary: rgb(0xb3a897),
+                text_muted: rgb(0x7d7365),
+                accent: rgb(0xf0a24a),
+                accent_soft: rgba(0xf0a24a59),
+                accent_text: rgb(0xffffff),
                 success: rgb(0x34d399),
-                danger: rgb(0xf87171),
+                danger: rgb(0xe0533f),
             },
         }
     }
@@ -515,11 +517,13 @@ impl Theme {
 
     pub fn with_accent(mut self, argb: u32) -> Self {
         let accent = rgba(argb);
+        let (_, _, l) = rgb_to_hsl(accent);
         self.accent = accent;
-        self.accent_soft = rgba((argb & 0xffffff00) | 0x33);
+        self.accent_soft = with_alpha(accent, 0.35);
         self.accent_custom = Some(argb);
-        self.accent_text = if brightness(accent) > 0.62 {
-            rgb(0x101318)
+        // Original `theme.ts applyAccent`: custom accents with l > 0.72 use `#5a3a10` on buttons.
+        self.accent_text = if l > 0.72 {
+            rgb(0x5a3a10)
         } else {
             rgb(0xffffff)
         };
@@ -534,6 +538,10 @@ impl Theme {
             base = base.skin_surfaces(self.skin.unwrap());
         }
         base
+    }
+
+    pub fn is_standard(&self) -> bool {
+        self.style == ThemeStyle::Standard
     }
 
     pub fn is_skeuo(&self) -> bool {
@@ -577,9 +585,84 @@ impl Theme {
                 linear_color_stop(rgba(from), 0.0),
                 linear_color_stop(rgba(to), 1.0),
             )
+        } else if self.is_standard() {
+            // Original DynamicBackdrop: backdrop-1 -> backdrop-2 (60%) -> bg (100%).
+            let (b1, b2) = if self.kind == ThemeKind::Light {
+                (rgba(0xe7ecf4ff), rgba(0xeef1f7ff))
+            } else {
+                (rgba(0x241a10ff), rgba(0x14100bff))
+            };
+            linear_gradient(
+                180.0,
+                linear_color_stop(b1, 0.0),
+                linear_color_stop(b2, 1.0),
+            )
         } else {
             self.bg.into()
         }
+    }
+
+    /// `--accent-strong` derived like `theme.ts applyAccent` (darkened in light mode).
+    pub fn accent_strong(&self) -> Rgba {
+        let (h, s, l) = rgb_to_hsl(self.accent);
+        if self.kind == ThemeKind::Light {
+            hsl_to_rgb(h, (s * 1.04).min(1.0), (l - 0.12).max(0.3))
+        } else {
+            hsl_to_rgb(h, (s * 0.9).max(0.0), (l + 0.12).min(0.94))
+        }
+    }
+
+    /// `--accent-weak`: accent at 0.14 alpha (original selection tint).
+    pub fn accent_weak(&self) -> Rgba {
+        with_alpha(self.accent, 0.14)
+    }
+
+    /// `--shade`: subtle resting surface fill.
+    pub fn shade(&self) -> Rgba {
+        self.bg_soft
+    }
+
+    /// `--shade-strong`: ghost button hover / kbd background.
+    pub fn shade_strong(&self) -> Rgba {
+        if self.is_standard() {
+            if self.kind == ThemeKind::Light {
+                rgba(0x2b35461a)
+            } else {
+                rgba(0xf3ede317)
+            }
+        } else {
+            self.border
+        }
+    }
+
+    /// `--shade-hover`: ghost item hover fill.
+    pub fn shade_hover(&self) -> Rgba {
+        self.bg_hover
+    }
+
+    /// Track-panel glass surface (`.glass.track-panel` in standard theme).
+    pub fn card_glass(&self) -> Rgba {
+        if self.is_standard() {
+            if self.skin.is_some() {
+                if self.kind == ThemeKind::Light {
+                    rgba(0xffffff57)
+                } else {
+                    rgba(0x0e0d1242)
+                }
+            } else if self.kind == ThemeKind::Light {
+                rgba(0x2b354609)
+            } else {
+                rgba(0x0d0a0840)
+            }
+        } else {
+            self.bg_elevated
+        }
+    }
+
+    /// Player capsule background (uses the opaque-enough `--bar-tint` so text stays legible
+    /// in GPUI which has no backdrop blur filter).
+    pub fn bar_bg(&self) -> Rgba {
+        self.bg_player
     }
 
     pub fn load() -> Self {
@@ -602,7 +685,7 @@ impl Theme {
 
     pub fn r_sm(&self) -> Pixels {
         match self.style {
-            ThemeStyle::Standard => px(6.0),
+            ThemeStyle::Standard => px(8.0),
             ThemeStyle::Skeuo => px(4.0),
             ThemeStyle::Liquid => px(10.0),
             ThemeStyle::Sheep => px(12.0),
@@ -610,7 +693,7 @@ impl Theme {
     }
     pub fn r_md(&self) -> Pixels {
         match self.style {
-            ThemeStyle::Standard => px(10.0),
+            ThemeStyle::Standard => px(12.0),
             ThemeStyle::Skeuo => px(8.0),
             ThemeStyle::Liquid => px(18.0),
             ThemeStyle::Sheep => px(20.0),
@@ -618,25 +701,66 @@ impl Theme {
     }
     pub fn r_lg(&self) -> Pixels {
         match self.style {
-            ThemeStyle::Standard => px(16.0),
+            ThemeStyle::Standard => px(24.0),
             ThemeStyle::Skeuo => px(14.0),
             ThemeStyle::Liquid => px(26.0),
             ThemeStyle::Sheep => px(28.0),
         }
     }
-    pub fn title_h(&self) -> Pixels {
-        px(44.0)
+}
+
+fn with_alpha(color: Rgba, alpha: f32) -> Rgba {
+    Rgba { r: color.r, g: color.g, b: color.b, a: alpha.clamp(0.0, 1.0) }
+}
+
+fn rgb_to_hsl(c: Rgba) -> (f32, f32, f32) {
+    let (r, g, b) = (c.r, c.g, c.b);
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) / 2.0;
+    if (max - min).abs() < 1e-6 {
+        return (0.0, 0.0, l);
     }
-    pub fn player_h(&self) -> Pixels {
-        px(88.0)
+    let d = max - min;
+    let s = if l > 0.5 { d / (2.0 - max - min) } else { d / (max + min) };
+    let h = if (max - r).abs() < 1e-6 {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max - g).abs() < 1e-6 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h / 6.0, s, l)
+}
+
+fn hue_to_rgb(p: f32, q: f32, mut t: f32) -> f32 {
+    if t < 0.0 {
+        t += 1.0;
     }
-    pub fn sidebar_w(&self) -> Pixels {
-        px(228.0)
+    if t > 1.0 {
+        t -= 1.0;
+    }
+    if t < 1.0 / 6.0 {
+        p + (q - p) * 6.0 * t
+    } else if t < 1.0 / 2.0 {
+        q
+    } else if t < 2.0 / 3.0 {
+        p + (q - p) * (2.0 / 3.0 - t) * 6.0
+    } else {
+        p
     }
 }
 
-fn brightness(color: Rgba) -> f32 {
-    0.299 * color.r + 0.587 * color.g + 0.114 * color.b
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> Rgba {
+    if s <= 1e-6 {
+        return gpui::rgb(((l * 255.0) as u32) << 16 | ((l * 255.0) as u32) << 8 | (l * 255.0) as u32);
+    }
+    let q = if l < 0.5 { l * (1.0 + s) } else { l + s - l * s };
+    let p = 2.0 * l - q;
+    let r = hue_to_rgb(p, q, h + 1.0 / 3.0);
+    let g = hue_to_rgb(p, q, h);
+    let b = hue_to_rgb(p, q, h - 1.0 / 3.0);
+    Rgba { r, g, b, a: 1.0 }
 }
 
 #[cfg(test)]

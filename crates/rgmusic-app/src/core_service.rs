@@ -394,6 +394,15 @@ impl CoreService {
             .collect()
     }
 
+    pub fn create_playlist(&self, name: &str) -> Result<i64, String> {
+        let name = name.trim();
+        if name.is_empty() {
+            return Err("歌单名称不能为空".into());
+        }
+        let conn = self.core.db.lock();
+        db::create_playlist(&conn, name)
+    }
+
     pub fn add_folder(&self, path: &str) -> Result<bool, String> {
         let p = PathBuf::from(path);
         if !p.is_dir() {

@@ -74,6 +74,11 @@ impl TextInput {
         self.content.clone()
     }
 
+    pub fn set_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let utf16_len = self.content.encode_utf16().count();
+        self.replace_text_in_range(Some(0..utf16_len), text, window, cx);
+    }
+
 
     fn submit(&mut self, _: &Submit, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(cb) = &self.on_submit {

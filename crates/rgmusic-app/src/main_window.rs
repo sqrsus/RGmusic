@@ -14,7 +14,7 @@ use gpui::{
     anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient, px, relative, rgba, svg, uniform_list, Anchor, AnyElement, App, Bounds,
     Context, Entity, FocusHandle, Focusable, Image, ImageFormat, ImageSource, ObjectFit, IntoElement, MouseButton, SharedString, point, size,
     Stateful, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowHandle, WindowKind, WindowOptions,
+    FontWeight, WindowControlArea, WindowHandle, WindowKind, WindowOptions,
 };
 
 use rgmusic_platform::hotkeys::HotkeyAction;
@@ -149,7 +149,6 @@ pub struct MainWindow {
     repeat_one: bool,
     query: String,
     sort: SortMode,
-    sort_open: bool,
     import_modal: bool,
     tag_modal: Option<TagEditState>,
     delete_confirm: Option<Vec<i64>>,
@@ -242,6 +241,14 @@ pub struct MainWindow {
     skin_opacity: u8,
     fx_enabled: bool,
     custom_skin: Option<String>,
+    skin_picker_open: bool,
+    vol_popover_open: bool,
+    quick_search_open: bool,
+    quick_search: Entity<TextInput>,
+    quick_search_query: String,
+    _quick_search_sub: gpui::Subscription,
+    new_playlist_open: bool,
+    playlist_input: Entity<TextInput>,
     _task: gpui::Task<()>,
 }
 
@@ -275,17 +282,6 @@ enum SortMode {
     Title,
     Artist,
     Duration,
-}
-
-impl SortMode {
-    fn label(self) -> &'static str {
-        match self {
-            SortMode::Default => "默认排序",
-            SortMode::Title => "按标题",
-            SortMode::Artist => "按歌手",
-            SortMode::Duration => "按时长",
-        }
-    }
 }
 
 impl Focusable for MainWindow {
@@ -335,6 +331,20 @@ impl MainWindow {
         let nav_pass = cx.new(|cx| TextInput::new("密码", "", cx, |_, _, _| {}, |_, _, _| {}));
         let nav_query = cx.new(|cx| TextInput::new("搜索 Navidrome 曲库", "", cx, |_, _, _| {}, |_, _, _| {}));
         let bili_input = cx.new(|cx| TextInput::new("B 站视频 / 收藏夹 / UP 主链接", "", cx, |_, _, _| {}, |_, _, _| {}));
+        let quick_search = cx.new(|cx| {
+            TextInput::new(
+                "搜索本地歌曲、歌手、专辑，或跳转在线搜索…",
+                "",
+                cx,
+                |_text, _window, _cx| {},
+                |_text, _window, _cx| {},
+            )
+        });
+        let quick_search_sub = cx.observe(&quick_search, |this: &mut Self, input, cx| {
+            this.quick_search_query = input.read(cx).text().to_string();
+            cx.notify();
+        });
+        let playlist_input = cx.new(|cx| TextInput::new("歌单名称", "", cx, |_, _, _| {}, |_, _, _| {}));
 
         let PlatformHandles {
             tray,
@@ -482,7 +492,6 @@ impl MainWindow {
             repeat_one: session.repeat == 2,
             query: String::new(),
             sort: SortMode::Default,
-            sort_open: false,
             import_modal: false,
             tag_modal: None,
             delete_confirm: None,
@@ -596,6 +605,14 @@ impl MainWindow {
             skin_opacity: appearance.skin_opacity,
             fx_enabled: appearance.fx_enabled,
             custom_skin: appearance.custom_skin.filter(|p| std::path::Path::new(p).is_file()),
+            skin_picker_open: false,
+            vol_popover_open: false,
+            quick_search_open: false,
+            quick_search,
+            quick_search_query: String::new(),
+            _quick_search_sub: quick_search_sub,
+            new_playlist_open: false,
+            playlist_input,
             _task: cx.spawn(async move |this, cx| {
                 MainWindow::poll_platform(this, cx, tray_rx, hotkey_rx, media_rx).await;
             }),
@@ -2503,17 +2520,67 @@ impl MainWindow {
     }
 
     fn cycle_speed(&mut self) {
-        let next = match self.speed {
-            s if s < 1.25 => 1.25,
-            s if s < 1.5 => 1.5,
-            s if s < 2.0 => 2.0,
-            _ => 1.0,
-        };
+        // Original `PlayerBar.tsx` SPEEDS = [0.75, 1, 1.25, 1.5, 2].
+        const SPEEDS: [f32; 5] = [0.75, 1.0, 1.25, 1.5, 2.0];
+        let next = SPEEDS
+            .iter()
+            .copied()
+            .find(|s| *s > self.speed + 0.001)
+            .unwrap_or(1.0);
         self.speed = next;
         if let Some(core) = &self.core {
             let _ = core.set_speed(next);
         }
-        self.show_toast(format!("播放速度 {next:.2}×").into());
+        self.show_toast(format!("播放速度 {next}x").into());
+    }
+
+    fn create_playlist_named(&mut self, name: &str, cx: &mut Context<Self>) {
+        let name = name.trim().to_string();
+        if name.is_empty() {
+            self.show_toast("歌单名称不能为空".into());
+            cx.notify();
+            return;
+        }
+        if let Some(core) = &self.core {
+            match core.create_playlist(&name) {
+                Ok(id) => {
+                    self.data.playlists = core
+                        .list_playlists()
+                        .into_iter()
+                        .map(|(id, name, count, track_ids)| crate::demo::UiPlaylist {
+                            id,
+                            name: name.into(),
+                            count,
+                            track_ids,
+                        })
+                        .collect();
+                    self.new_playlist_open = false;
+                    self.nav = Nav::Playlist(id);
+                    self.show_toast(format!("已创建歌单「{name}」").into());
+                }
+                Err(err) => self.show_toast(format!("创建歌单失败：{err}").into()),
+            }
+        } else {
+            let next_id = self
+                .data
+                .playlists
+                .iter()
+                .map(|p| p.id.saturating_abs())
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let id = -next_id;
+            self.data.playlists.push(crate::demo::UiPlaylist {
+                id,
+                name: name.clone().into(),
+                count: 0,
+                track_ids: Vec::new(),
+            });
+            self.new_playlist_open = false;
+            self.nav = Nav::Playlist(id);
+            self.show_toast(format!("已创建歌单「{name}」（演示数据）").into());
+        }
+        cx.notify();
     }
 
     fn open_tag_editor(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -2719,7 +2786,7 @@ impl MainWindow {
                     Nav::Recent => t.last_played > 0,
                     Nav::Playlist(_) => playlist_ids
                         .as_ref()
-                        .map(|ids| ids.is_empty() || ids.contains(&t.id))
+                        .map(|ids| ids.contains(&t.id))
                         .unwrap_or(true),
                 };
                 nav_ok
@@ -2781,7 +2848,16 @@ impl MainWindow {
         cx.notify();
     }
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
+        if !matches!(self.nav, Nav::Library | Nav::Favorites | Nav::Recent | Nav::Playlist(_)) {
+            self.nav = Nav::Library;
+        }
         self.search.read(cx).handle().focus(window, cx);
+        cx.notify();
+    }
+    fn on_open_quick_search(&mut self, _: &OpenQuickSearch, window: &mut Window, cx: &mut Context<Self>) {
+        self.skin_picker_open = false;
+        self.quick_search_open = true;
+        self.quick_search.read(cx).handle().focus(window, cx);
         cx.notify();
     }
     fn on_settings(&mut self, _: &OpenSettings, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2799,12 +2875,16 @@ impl MainWindow {
         cx.notify();
     }
     fn on_close_overlay(&mut self, _: &CloseOverlay, _window: &mut Window, cx: &mut Context<Self>) {
-        self.sort_open = false;
         self.import_modal = false;
         self.tag_modal = None;
         self.delete_confirm = None;
         self.queue_open = false;
         self.context_menu = None;
+        self.sleep_menu_open = false;
+        self.vol_popover_open = false;
+        self.skin_picker_open = false;
+        self.quick_search_open = false;
+        self.new_playlist_open = false;
         self.clear_online_qr();
         cx.notify();
     }
@@ -2971,340 +3051,677 @@ impl MainWindow {
             .into_any_element()
     }
 
-    fn render_theme_crest(&self, size: f32) -> AnyElement {
-        let t = self.theme;
-        if t.is_sheep() {
-            let image = self.cached_image("sheep:emblem", ImageFormat::Webp, assets::sheep_emblem(t.kind));
+    fn brand_logo(&self, px_size: f32) -> AnyElement {
+        if self.theme.is_sheep() {
+            let image = self.cached_image("sheep:emblem", ImageFormat::Webp, assets::sheep_emblem(self.theme.kind));
             return div()
-                .size(px(size))
-                .rounded(px(8.0))
+                .size(px(px_size))
+                .flex_shrink_0()
+                .rounded(px(10.0))
                 .overflow_hidden()
-                .child(img(ImageSource::Image(image)).size_full().object_fit(ObjectFit::Cover))
+                .child(img(ImageSource::Image(image)).size_full().object_fit(ObjectFit::Contain))
                 .into_any_element();
         }
-        if t.is_skeuo() {
-            return div()
-                .size(px(size))
-                .rounded_full()
-                .bg(linear_gradient(
-                    90.0,
-                    linear_color_stop(rgba(0x6b5540), 0.0),
-                    linear_color_stop(rgba(0x2a1f16), 1.0),
-                ))
+        let image = self.cached_image("brand:logo", ImageFormat::Png, assets::brand_logo_png());
+        div()
+            .size(px(px_size))
+            .flex_shrink_0()
+            .child(img(ImageSource::Image(image)).size(px(px_size)))
+            .into_any_element()
+    }
+
+    /// Original `Titlebar.tsx` (standard): absolute top-right 3 × 44×36 buttons,
+    /// no logo / title text / bottom border.
+    fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let maximized = window.is_maximized() || self.geometry.maximized;
+        div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .h(px(36.0))
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .id("tb-min")
+                    .w(px(44.0))
+                    .h(px(36.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(t.text_secondary)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.shade_strong()).text_color(t.text))
+                    .on_click(|_, window, _| window.minimize_window())
+                    .child(icon_svg("minus", 14.0, t.text_secondary)),
+            )
+            .child(
+                div()
+                    .id("tb-max")
+                    .w(px(44.0))
+                    .h(px(36.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(t.text_secondary)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.shade_strong()).text_color(t.text))
+                    .on_click(|_, window, _| {
+                        #[cfg(windows)]
+                        rgmusic_platform::win::toggle_maximize(window_hwnd(window));
+                        #[cfg(not(windows))]
+                        window.zoom_window();
+                    })
+                    .child(icon_svg(if maximized { "copy" } else { "square" }, 11.0, t.text_secondary)),
+            )
+            .child(
+                div()
+                    .id("tb-close")
+                    .w(px(44.0))
+                    .h(px(36.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(t.text_secondary)
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgba(0xc73e2eff)).text_color(rgba(0xffffffff)))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if this.on_window_close_requested(window, cx) {
+                            cx.quit();
+                        } else {
+                            cx.notify();
+                        }
+                    }))
+                    .child(icon_svg("x", 15.0, t.text_secondary)),
+            )
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn nav_item(
+        &self,
+        id: &'static str,
+        label: &str,
+        icon_name: &'static str,
+        nav: Nav,
+        online_src: Option<OnlineSource>,
+        count: Option<usize>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<gpui::Div> {
+        let t = self.theme;
+        let active = match online_src {
+            Some(src) => self.nav == Nav::Online && self.online_source == src,
+            None => self.nav == nav,
+        };
+        let expanded = self.sidebar_open;
+        let icon_color = if active { t.accent } else { t.text_secondary };
+        if expanded {
+            let row = div()
+                .id(id)
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(14.0))
+                .h(px(44.0))
+                .pl(px(16.0))
+                .pr(px(12.0))
+                .rounded(px(12.0))
                 .border_1()
-                .border_color(rgba(0xd6a24a))
+                .border_color(rgba(0x00000000))
+                .text_size(px(13.5))
+                .when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
+                .bg(if active { t.accent_weak() } else { rgba(0x00000000) })
+                .text_color(if active { t.text } else { t.text_secondary })
+                .cursor_pointer()
+                .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match online_src {
+                        Some(src) => {
+                            this.nav = Nav::Online;
+                            this.select_online_source(src);
+                        }
+                        None => this.nav = nav,
+                    }
+                    this.context_menu = None;
+                    cx.notify();
+                }));
+            let mut row = row
+                .when(active, |s| {
+                    s.child(
+                        div()
+                            .absolute()
+                            .left(px(3.0))
+                            .top(px(12.0))
+                            .w(px(3.0))
+                            .h(px(20.0))
+                            .rounded_full()
+                            .bg(t.accent),
+                    )
+                })
+                .child(
+                    div()
+                        .w(px(17.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(icon_color)
+                        .child(icon_svg(icon_name, 17.0, icon_color)),
+                )
+                .child(div().flex_1().min_w(px(0.0)).truncate().child(label.to_string()));
+            if let Some(count) = count {
+                row = row.child(
+                    div()
+                        .ml_auto()
+                        .text_size(px(11.5))
+                        .text_color(t.text_muted)
+                        .child(format!("{count}")),
+                );
+            }
+            row
+        } else {
+            div()
+                .id(id)
+                .relative()
+                .mx_auto()
+                .w(px(40.0))
+                .h(px(40.0))
+                .rounded(px(12.0))
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_color(rgba(0xf3d493))
-                .text_size(px(size * 0.5))
-                .child("♪")
-                .into_any_element();
+                .bg(if active { t.accent_weak() } else { rgba(0x00000000) })
+                .text_color(if active { t.accent } else { t.text_secondary })
+                .cursor_pointer()
+                .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    match online_src {
+                        Some(src) => {
+                            this.nav = Nav::Online;
+                            this.select_online_source(src);
+                        }
+                        None => this.nav = nav,
+                    }
+                    this.context_menu = None;
+                    cx.notify();
+                }))
+                .child(icon_svg(icon_name, 17.0, icon_color))
         }
-        div()
-            .size(px(size))
-            .rounded(if t.is_liquid() { px(12.0) } else { px(8.0) })
-            .bg(if t.is_liquid() {
-                linear_gradient(
-                    135.0,
-                    linear_color_stop(t.accent, 0.0),
-                    linear_color_stop(rgba(0x818cf8), 1.0),
-                )
-            } else {
-                t.accent.into()
-            })
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_color(t.accent_text)
-            .text_size(px(size * 0.54))
-            .child("♪")
-            .into_any_element()
     }
 
-    fn render_titlebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-        div()
-            .flex()
-            .items_center()
-            .h(t.title_h())
-            .w_full()
-            .px(px(12.0))
-            .bg(if t.is_liquid() {
-                linear_gradient(
-                    135.0,
-                    linear_color_stop(rgba(0x9be7ff38), 0.0),
-                    linear_color_stop(rgba(0x818cf81a), 1.0),
-                )
-            } else if t.is_skeuo() {
-                linear_gradient(
-                    90.0,
-                    linear_color_stop(t.bg_elevated, 0.0),
-                    linear_color_stop(t.bg_soft, 1.0),
-                )
-            } else {
-                t.bg.into()
-            })
-            .border_b_1()
-            .border_color(if t.is_liquid() { t.border_strong } else { t.border })
-            .child({
-                let drag_area = div()
-                    .id("titlebar-drag")
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .h_full()
-                    .flex_1()
-                    // On Windows this makes WM_NCHITTEST report HTCAPTION,
-                    // letting the OS handle dragging, double-click and snap.
-                    // GPUI start_window_move() is a no-op on Windows.
-                    .window_control_area(WindowControlArea::Drag);
-                #[cfg(not(windows))]
-                let drag_area = drag_area.on_mouse_down(MouseButton::Left, |_, window, _| {
-                    window.start_window_move();
-                });
-                drag_area
-                    .child(self.render_theme_crest(24.0))
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(t.text)
-                            .child("RGmusic"),
-                    )
-                    .child(ui::chip("GPUI · P6", t, true))
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(
-                        ui::icon_button("tb-theme", "◐", t, false, 30.0, 15.0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.theme = this.theme.toggle();
-                                this.theme.save();
-                                this.show_toast("主题已切换".into());
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        ui::icon_button("tb-settings", "⚙", t, false, 30.0, 15.0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.nav = Nav::Settings;
-                                cx.notify();
-                            })),
-                    )
-                    .child(div().w(px(6.0)))
-                    .child(
-                        ui::icon_button("tb-min", "–", t, false, 34.0, 16.0)
-                            .on_click(|_, window, _| window.minimize_window()),
-                    )
-                    .child(
-                        ui::icon_button("tb-max", "□", t, false, 34.0, 13.0).on_click(
-                            |_, window, _| {
-                                #[cfg(windows)]
-                                rgmusic_platform::win::toggle_maximize(window_hwnd(window));
-                                #[cfg(not(windows))]
-                                window.zoom_window();
-                            },
-                        ),
-                    )
-                    .child(
-                        ui::icon_button("tb-close", "✕", t, false, 34.0, 13.0)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if this.on_window_close_requested(window, cx) {
-                                    cx.quit();
-                                } else {
-                                    cx.notify();
-                                }
-                            })),
-                    ),
-            )
-            .into_any_element()
+    fn open_quick_search_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quick_search_open = true;
+        self.skin_picker_open = false;
+        self.vol_popover_open = false;
+        self.sleep_menu_open = false;
+        self.queue_open = false;
+        self.quick_search.read(cx).handle().focus(window, cx);
+        cx.notify();
     }
 
-    fn nav_item(&self, id: &'static str, label: &str, glyph: &str, nav: Nav, cx: &mut Context<Self>) -> Stateful<gpui::Div> {
-        let t = self.theme;
-        let active = self.nav == nav;
-        div()
-            .id(id)
-            .flex()
-            .items_center()
-            .gap_3()
-            .h(px(36.0))
-            .px(px(10.0))
-            .rounded(t.r_sm())
-            .bg(if active { t.bg_active } else { t.bg_sidebar })
-            .text_color(if active { t.accent } else { t.text_secondary })
-            .text_size(px(13.0))
-            .cursor_pointer()
-            .hover(|s| s.bg(t.bg_hover))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.nav = nav;
-                this.context_menu = None;
-                cx.notify();
-            }))
-            .child(div().w(px(18.0)).flex().justify_center().child(glyph.to_string()))
-            .child(label.to_string())
-    }
-
-    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-                let mut navs: Vec<Stateful<gpui::Div>> = Vec::new();
-        navs.push(self.nav_item("nav-lib", "本地曲库", "▤", Nav::Library, cx));
-        navs.push(self.nav_item("nav-now", "正在播放", "▶", Nav::NowPlaying, cx));
-        navs.push(self.nav_item("nav-online", "在线曲库", "◎", Nav::Online, cx));
-        navs.push(self.nav_item("nav-sources", "音源", "⛁", Nav::Sources, cx));
-        navs.push(self.nav_item("nav-recognize", "听歌识曲", "◉", Nav::Recognize, cx));
-        navs.push(self.nav_item("nav-downloads", "下载管理", "↓", Nav::Downloads, cx));
-
-        let mut playlists: Vec<Stateful<gpui::Div>> = Vec::new();
-        for p in &self.data.playlists {
-            let id = p.id;
-            let label = p.name.to_string();
-            let nav = Nav::Playlist(id);
-            let active = self.nav == nav;
-            playlists.push(
-                div()
-                    .id(SharedString::from(format!("pl-{id}")))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .h(px(32.0))
-                    .px(px(10.0))
-                    .rounded(t.r_sm())
-                    .bg(if active { t.bg_active } else { t.bg_sidebar })
-                    .text_color(if active { t.accent } else { t.text_secondary })
-                    .text_size(px(12.5))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(t.bg_hover))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.nav = nav;
-                        cx.notify();
-                    }))
-                    .child(label)
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(t.text_muted)
-                            .child(format!("{}", p.count)),
-                    ),
-            );
+    fn open_settings_page(&mut self, cx: &mut Context<Self>) {
+        self.nav = Nav::Settings;
+        if let Some(core) = &self.core {
+            core.cache_stats();
+            core.load_settings();
         }
+        cx.notify();
+    }
 
-        div()
-            .flex()
-            .flex_col()
-            .w(t.sidebar_w())
-            .h_full()
-            .bg(if t.is_liquid() {
-                linear_gradient(
-                    180.0,
-                    linear_color_stop(t.bg_sidebar, 0.0),
-                    linear_color_stop(rgba(0x22d3ee12), 1.0),
-                )
-            } else {
-                t.bg_sidebar.into()
-            })
-            .border_r_1()
-            .border_color(if t.is_liquid() || t.is_skeuo() { t.border_strong } else { t.border })
-            .px(px(10.0))
-            .py(px(12.0))
-            .gap_1()
-            .when(t.is_sheep(), |s| {
-                s.child(
+    fn render_sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let expanded = self.sidebar_open;
+        let logo = self.brand_logo(if expanded { 42.0 } else { 34.0 });
+
+        let brand: AnyElement = if expanded {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(12.0))
+                .px(px(10.0))
+                .pt(px(8.0))
+                .pb(px(24.0))
+                .child(logo)
+                .child(
                     div()
+                        .flex_1()
+                        .min_w(px(0.0))
                         .flex()
-                        .justify_center()
-                        .pb(px(6.0))
+                        .flex_col()
+                        .gap(px(2.0))
                         .child(
                             div()
-                                .w(px(92.0))
-                                .h(px(46.0))
-                                .overflow_hidden()
-                                .child(
-                                    img(ImageSource::Image(self.cached_image(
-                                        "sheep:emblem",
-                                        ImageFormat::Webp,
-                                        assets::sheep_emblem(t.kind),
-                                    )))
-                                    .size_full()
-                                    .object_fit(ObjectFit::Contain),
-                                ),
+                                .text_size(px(15.0))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(t.text)
+                                .child("RustMusic"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(t.text_muted)
+                                .child("HI-FI PLAYER"),
                         ),
                 )
-            })
-            .children(navs)
-            .child(div().h(px(10.0)))
-            .child(ui::divider(t))
-            .child(
-                div()
-                    .px(px(10.0))
-                    .pt(px(8.0))
-                    .pb(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(t.text_muted)
-                    .child("我的音乐"),
-            )
-            .child(self.nav_item("nav-fav", "我喜欢", "♥", Nav::Favorites, cx))
-            .child(self.nav_item("nav-recent", "最近播放", "◷", Nav::Recent, cx))
-            .child(div().h(px(10.0)))
-            .child(ui::divider(t))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(10.0))
-                    .pt(px(8.0))
-                    .pb(px(4.0))
-                    .child(
+                .child(
+                    div()
+                        .id("nav-collapse")
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(t.text_muted)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sidebar_open = false;
+                            cx.notify();
+                        }))
+                        .child(icon_svg("panel-left-close", 14.0, t.text_muted)),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(8.0))
+                .pt(px(4.0))
+                .pb(px(16.0))
+                .child(logo)
+                .child(
+                    div()
+                        .id("nav-expand")
+                        .w(px(28.0))
+                        .h(px(28.0))
+                        .rounded(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(t.text_muted)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.sidebar_open = true;
+                            cx.notify();
+                        }))
+                        .child(icon_svg("panel-left-open", 15.0, t.text_muted)),
+                )
+                .into_any_element()
+        };
+
+        let quick_search_btn: AnyElement = if expanded {
+            div()
+                .id("nav-quick-search")
+                .w_full()
+                .h(px(36.0))
+                .mb(px(12.0))
+                .px(px(12.0))
+                .rounded(px(12.0))
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .bg(t.shade())
+                .border_1()
+                .border_color(t.border)
+                .text_size(px(12.0))
+                .text_color(t.text_muted)
+                .cursor_pointer()
+                .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_quick_search_modal(window, cx);
+                }))
+                .child(icon_svg("search", 14.0, t.accent))
+                .child(div().flex_1().min_w(px(0.0)).truncate().child("全库 / 在线快搜…"))
+                .child(
+                    div()
+                        .px(px(5.0))
+                        .py(px(1.0))
+                        .rounded(px(4.0))
+                        .bg(t.shade_strong())
+                        .text_size(px(10.0))
+                        .text_color(t.text_muted)
+                        .child("Ctrl+K"),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .justify_center()
+                .mb(px(10.0))
+                .child(
+                    div()
+                        .id("nav-quick-search")
+                        .size(px(36.0))
+                        .rounded(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(t.accent)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.shade_hover()))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_quick_search_modal(window, cx);
+                        }))
+                        .child(icon_svg("search", 15.0, t.accent)),
+                )
+                .into_any_element()
+        };
+
+        // Original NAV order: 资料库 / 我喜欢 / 最近播放 / 网易云 / QQ音乐 / 酷狗 / 听歌识曲 / 在线音源.
+        let liked_count = self.data.tracks.iter().filter(|tr| tr.liked).count()
+            + self.online_liked.len();
+        let primary_navs = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.0))
+            .child(self.nav_item("nav-lib", "资料库", "library", Nav::Library, None, None, cx))
+            .child(self.nav_item("nav-fav", "我喜欢", "heart", Nav::Favorites, None, Some(liked_count), cx))
+            .child(self.nav_item("nav-recent", "最近播放", "clock-3", Nav::Recent, None, None, cx))
+            .child(self.nav_item("nav-netease", "网易云", "cloud", Nav::Online, Some(OnlineSource::Netease), None, cx))
+            .child(self.nav_item("nav-qq", "QQ音乐", "disc-album", Nav::Online, Some(OnlineSource::Qq), None, cx))
+            .child(self.nav_item("nav-kugou", "酷狗", "music-2", Nav::Online, Some(OnlineSource::Kugou), None, cx))
+            .child(self.nav_item("nav-recognize", "听歌识曲", "audio-lines", Nav::Recognize, None, None, cx))
+            .child(self.nav_item("nav-sources", "在线音源", "radio", Nav::Sources, None, None, cx));
+
+        let mut sidebar = div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(if expanded { px(236.0) } else { px(68.0) })
+            .h_full()
+            .bg(if t.is_standard() { rgba(0x00000000) } else { t.bg_sidebar })
+            .px(if expanded { px(16.0) } else { px(8.0) })
+            .pt(px(12.0))
+            .child(brand)
+            .child(quick_search_btn)
+            .child(primary_navs);
+
+        if expanded {
+            let mut pl_rows: Vec<Stateful<gpui::Div>> = Vec::new();
+            for p in &self.data.playlists {
+                let id = p.id;
+                let label = p.name.to_string();
+                let nav = Nav::Playlist(id);
+                let active = self.nav == nav;
+                pl_rows.push(
+                    div()
+                        .id(SharedString::from(format!("pl-{id}")))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .h(px(40.0))
+                        .pl(px(12.0))
+                        .pr(px(12.0))
+                        .rounded(px(12.0))
+                        .flex_shrink_0()
+                        .bg(if active { t.shade_strong() } else { rgba(0x00000000) })
+                        .text_color(if active { t.text } else { t.text_secondary })
+                        .text_size(px(13.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.nav = nav;
+                            this.context_menu = None;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_color(if active { t.accent } else { t.text_muted })
+                                .child(icon_svg("list-music", 15.0, if active { t.accent } else { t.text_muted })),
+                        )
+                        .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(t.text_muted)
+                                .child(format!("{}", p.count)),
+                        ),
+                );
+            }
+            sidebar = sidebar
+                .child(
+                    div()
+                        .mt(px(28.0))
+                        .mb(px(8.0))
+                        .px(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(t.text_muted)
+                                .child("播放列表"),
+                        )
+                        .child(
+                            div()
+                                .id("nav-new-playlist")
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded(px(8.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(t.text_muted)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.new_playlist_open = true;
+                                    this.playlist_input.read(cx).handle().focus(window, cx);
+                                    cx.notify();
+                                }))
+                                .child(icon_svg("plus", 15.0, t.text_muted)),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("sidebar-playlists")
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h(px(0.0))
+                        .overflow_y_scroll()
+                        .gap(px(2.0))
+                        .children(pl_rows),
+                );
+        } else {
+            sidebar = sidebar
+                .child(
+                    div()
+                        .my(px(12.0))
+                        .h(px(1.0))
+                        .w_full()
+                        .bg(t.border),
+                )
+                .child(
+                    div()
+                        .id("nav-new-playlist")
+                        .mx_auto()
+                        .w(px(40.0))
+                        .h(px(40.0))
+                        .rounded(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(t.text_muted)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.new_playlist_open = true;
+                            this.playlist_input.read(cx).handle().focus(window, cx);
+                            cx.notify();
+                        }))
+                        .child(icon_svg("plus", 15.0, t.text_muted)),
+                )
+                .child(div().flex_1());
+        }
+
+        // Bottom pinned actions: 设置 + 皮肤 (no top border, original structure).
+        let settings_active = self.nav == Nav::Settings;
+        let bottom = if expanded {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .gap(px(8.0))
+                .pb(px(10.0))
+                .when(self.scan.map(|s| s.active).unwrap_or(false), |s| {
+                    let scan = self.scan.unwrap();
+                    s.child(
                         div()
-                            .text_size(px(11.0))
-                            .text_color(t.text_muted)
-                            .child("歌单"),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .px(px(12.0))
+                            .text_size(px(12.0))
+                            .text_color(t.accent)
+                            .child(icon_svg("loader", 13.0, t.accent))
+                            .child(format!("扫描中 {}/{}", scan.done, scan.total)),
                     )
-                    .child(
-                        div()
-                            .text_size(px(15.0))
-                            .text_color(t.text_muted)
-                            .child("+"),
-                    ),
-            )
-            .children(playlists)
-            .child(div().flex_1())
-            .child(self.nav_item("nav-settings", "设置", "⚙", Nav::Settings, cx))
-            .into_any_element()
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("nav-settings")
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h(px(44.0))
+                                .px(px(14.0))
+                                .rounded(px(12.0))
+                                .flex()
+                                .items_center()
+                                .gap(px(12.0))
+                                .bg(if settings_active { t.shade_strong() } else { rgba(0x00000000) })
+                                .text_color(if settings_active { t.text } else { t.text_secondary })
+                                .text_size(px(13.5))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_settings_page(cx);
+                                }))
+                                .child(icon_svg("settings", 17.0, if settings_active { t.text } else { t.text_secondary }))
+                                .child("设置"),
+                        )
+                        .child(
+                            div()
+                                .id("nav-skin")
+                                .h(px(44.0))
+                                .px(px(14.0))
+                                .rounded(px(12.0))
+                                .flex()
+                                .flex_shrink_0()
+                                .items_center()
+                                .gap(px(8.0))
+                                .bg(if self.skin_picker_open { t.shade_strong() } else { rgba(0x00000000) })
+                                .text_color(if self.skin_picker_open { t.text } else { t.text_secondary })
+                                .text_size(px(13.5))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.skin_picker_open = !this.skin_picker_open;
+                                    this.vol_popover_open = false;
+                                    this.sleep_menu_open = false;
+                                    this.queue_open = false;
+                                    cx.notify();
+                                }))
+                                .child(icon_svg("palette", 17.0, if self.skin_picker_open { t.text } else { t.text_secondary }))
+                                .child("皮肤"),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .flex_shrink_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(6.0))
+                .pb(px(10.0))
+                .child(
+                    div()
+                        .id("nav-settings")
+                        .size(px(40.0))
+                        .rounded(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(if settings_active { t.shade_strong() } else { rgba(0x00000000) })
+                        .text_color(if settings_active { t.text } else { t.text_secondary })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.open_settings_page(cx);
+                        }))
+                        .child(icon_svg("settings", 17.0, if settings_active { t.text } else { t.text_secondary })),
+                )
+                .child(
+                    div()
+                        .id("nav-skin")
+                        .size(px(40.0))
+                        .rounded(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(if self.skin_picker_open { t.shade_strong() } else { rgba(0x00000000) })
+                        .text_color(if self.skin_picker_open { t.text } else { t.text_secondary })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.skin_picker_open = !this.skin_picker_open;
+                            cx.notify();
+                        }))
+                        .child(icon_svg("palette", 17.0, if self.skin_picker_open { t.text } else { t.text_secondary })),
+                )
+                .into_any_element()
+        };
+
+        sidebar.child(bottom).into_any_element()
     }
 
     fn render_library_header(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-                let subtitle = format!(
-            "{} 首曲目{}",
-            self.filtered_indices().len(),
-            if self.data.demo { " · Demo" } else { "" }
-        );
-        let title = match self.nav {
-            Nav::Favorites => "我喜欢".to_string(),
-            Nav::Recent => "最近播放".to_string(),
-            Nav::Playlist(id) => self
-                .data
-                .playlists
-                .iter()
-                .find(|p| p.id == id)
-                .map(|p| p.name.to_string())
-                .unwrap_or_else(|| "本地曲库".to_string()),
-            _ => "本地曲库".to_string(),
+        let filtered = self.filtered_indices();
+        let count = filtered.len();
+        let first_index = filtered.first().copied();
+        let total_ms: u64 = filtered.iter().map(|i| self.data.tracks[*i].duration_ms).sum();
+        let minutes = total_ms / 60_000;
+        let (eyebrow_icon, eyebrow_label, title) = match self.nav {
+            Nav::Favorites => ("heart", "收藏的心动之歌".to_string(), "我喜欢".to_string()),
+            Nav::Recent => ("clock-3", "刚刚听过的旋律".to_string(), "最近播放".to_string()),
+            Nav::Playlist(id) => (
+                "list-music",
+                "播放列表".to_string(),
+                self.data
+                    .playlists
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| p.name.to_string())
+                    .unwrap_or_else(|| "播放列表".to_string()),
+            ),
+            _ => ("library", "你的全部音乐".to_string(), "资料库".to_string()),
         };
-        let first_index = self.filtered_indices().first().copied();
+        let subtitle = if minutes >= 1 {
+            format!("{count} 首  ·  共 {minutes} 分钟")
+        } else {
+            format!("{count} 首")
+        };
         let scan = self.scan;
         let selection_mode = self.selection_mode;
         let selected_count = self.selected.len();
+
         div()
             .flex()
             .flex_col()
-            .gap_4()
             .child(
+                // Row 1: eyebrow + 28px EXTRA_BOLD title on left, 导入 on right.
                 div()
                     .flex()
                     .items_end()
@@ -3313,59 +3730,59 @@ impl MainWindow {
                         div()
                             .flex()
                             .flex_col()
-                            .gap_1()
+                            .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_size(px(26.0))
-                                    .text_color(t.text)
-                                    .child(title),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_muted)
+                                    .child(icon_svg(eyebrow_icon, 12.0, t.accent))
+                                    .child(eyebrow_label),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.5))
-                                    .text_color(t.text_muted)
-                                    .child(subtitle),
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(28.0))
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_color(t.text)
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(t.text_secondary)
+                                            .child(subtitle),
+                                    ),
                             ),
                     )
                     .child(
                         div()
+                            .id("lib-import")
+                            .h(px(32.0))
+                            .px(px(13.0))
+                            .rounded_full()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                ui::button("lib-play", format!("▶  {}", "播放全部"), t, ui::ButtonKind::Primary)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(index) = first_index {
-                                            this.play_index(index);
-                                        } else {
-                                            this.show_toast("当前列表没有可播放曲目".into());
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                ui::button("lib-shuffle", format!("⇄  {}", "随机播放"), t, ui::ButtonKind::Secondary)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_shuffle(cx);
-                                    })),
-                            )
-                            .child(
-                                ui::button("lib-import", "导入", t, ui::ButtonKind::Ghost)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.import_modal = true;
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                ui::button("lib-select", if self.selection_mode { "完成" } else { "多选" }, t, ui::ButtonKind::Ghost)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.selection_mode = !this.selection_mode;
-                                        if !this.selection_mode {
-                                            this.selected.clear();
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
+                            .gap(px(6.0))
+                            .bg(t.shade())
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text_secondary)
+                            .text_size(px(12.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.import_modal = true;
+                                cx.notify();
+                            }))
+                            .child(icon_svg("folder-open", 13.0, t.text_secondary))
+                            .child("导入"),
                     ),
             )
             .when(scan.is_some(), move |this| {
@@ -3377,13 +3794,14 @@ impl MainWindow {
                 };
                 this.child(
                     div()
+                        .mt(px(10.0))
                         .flex()
                         .items_center()
                         .gap_3()
                         .px(px(12.0))
-                        .py(px(8.0))
-                        .rounded(t.r_sm())
-                        .bg(t.accent_soft)
+                        .py(px(6.0))
+                        .rounded(px(10.0))
+                        .bg(t.shade())
                         .text_size(px(12.0))
                         .text_color(t.accent)
                         .child(if scan.active {
@@ -3396,7 +3814,7 @@ impl MainWindow {
                                 .flex_1()
                                 .h(px(4.0))
                                 .rounded_full()
-                                .bg(t.bg_elevated)
+                                .bg(t.shade_strong())
                                 .child(
                                     div()
                                         .h_full()
@@ -3410,15 +3828,15 @@ impl MainWindow {
             .when(selection_mode, |this| {
                 this.child(
                     div()
+                        .mt(px(10.0))
                         .flex()
                         .items_center()
+                        .flex_wrap()
                         .gap_2()
                         .px(px(12.0))
                         .py(px(8.0))
-                        .rounded(t.r_sm())
-                        .bg(t.bg_elevated)
-                        .border_1()
-                        .border_color(t.border)
+                        .rounded(px(10.0))
+                        .bg(t.shade())
                         .text_size(px(12.0))
                         .text_color(t.text_secondary)
                         .child(format!("已选 {selected_count} 首"))
@@ -3467,82 +3885,156 @@ impl MainWindow {
                 )
             })
             .child(
+                // Row 2 (original control row): 播放全部 / 随机 / 批量管理 | 排序 chips ... search box.
                 div()
+                    .mt(px(14.0))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap(px(8.0))
                     .child(
                         div()
+                            .id("lib-play")
+                            .h(px(32.0))
+                            .px(px(14.0))
+                            .rounded_full()
                             .flex()
                             .items_center()
-                            .flex_1()
-                            .h(px(38.0))
-                            .px(px(10.0))
-                            .rounded(t.r_sm())
-                            .bg(t.bg_elevated)
-                            .border_1()
-                            .border_color(t.border)
-                            .child(div().text_color(t.text_muted).child("⌕"))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .ml(px(6.0))
-                                    .child(self.search.clone()),
-                            ),
+                            .gap(px(6.0))
+                            .bg(linear_gradient(
+                                135.0,
+                                linear_color_stop(t.accent_strong(), 0.0),
+                                linear_color_stop(t.accent, 1.0),
+                            ))
+                            .text_color(t.accent_text)
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.92))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if let Some(index) = first_index {
+                                    this.play_index(index);
+                                } else {
+                                    this.show_toast("当前列表没有可播放曲目".into());
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon_svg("play-fill", 13.0, t.accent_text))
+                            .child("播放全部"),
                     )
                     .child(
                         div()
-                            .relative()
-                            .child(
-                                ui::button("lib-sort", format!("{}  ▾", self.sort.label()), t, ui::ButtonKind::Secondary)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.sort_open = !this.sort_open;
-                                        cx.notify();
-                                    })),
-                            )
-                            .when(self.sort_open, |this| {
-                                this.child(
-                                    deferred(
-                                        anchored()
-                                            .anchor(Anchor::TopRight)
-                                            .snap_to_window_with_margin(px(8.0))
-                                            .child(
-                                                ui::menu_panel(t, 150.0)
-                                                    .child(
-                                                        ui::menu_item("sort-def", "默认排序", t, false)
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.sort = SortMode::Default;
-                                                                this.sort_open = false;
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        ui::menu_item("sort-title", "按标题", t, false)
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.sort = SortMode::Title;
-                                                                this.sort_open = false;
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        ui::menu_item("sort-artist", "按歌手", t, false)
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.sort = SortMode::Artist;
-                                                                this.sort_open = false;
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                    .child(
-                                                        ui::menu_item("sort-dur", "按时长", t, false)
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.sort = SortMode::Duration;
-                                                                this.sort_open = false;
-                                                                cx.notify();
-                                                            })),
-                                                    ),
-                                            ),
-                                    )
-                                    .priority(10),
+                            .id("lib-shuffle")
+                            .h(px(32.0))
+                            .px(px(12.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .bg(t.shade())
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(t.text)
+                            .text_size(px(12.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.shade_hover()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_shuffle(cx);
+                            }))
+                            .child(icon_svg("shuffle", 13.0, t.text))
+                            .child("随机"),
+                    )
+                    .child(
+                        div()
+                            .id("lib-select")
+                            .h(px(32.0))
+                            .px(px(12.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .bg(if selection_mode { t.accent_weak() } else { t.shade() })
+                            .border_1()
+                            .border_color(t.border)
+                            .text_color(if selection_mode { t.accent_strong() } else { t.text_secondary })
+                            .text_size(px(12.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.selection_mode = !this.selection_mode;
+                                if !this.selection_mode {
+                                    this.selected.clear();
+                                }
+                                cx.notify();
+                            }))
+                            .child(icon_svg("list-checks", 13.0, if selection_mode { t.accent_strong() } else { t.text_secondary }))
+                            .child(if selection_mode { "完成" } else { "批量管理" }),
+                    )
+                    .child(div().w(px(1.0)).h(px(14.0)).mx(px(4.0)).bg(t.border))
+                    .child(div().mr(px(2.0)).text_size(px(11.0)).text_color(t.text_muted).child("排序"))
+                    .children(
+                        [
+                            (SortMode::Default, "默认", "lib-sort-def"),
+                            (SortMode::Title, "标题", "lib-sort-title"),
+                            (SortMode::Artist, "歌手", "lib-sort-artist"),
+                            (SortMode::Duration, "时长", "lib-sort-dur"),
+                        ]
+                        .into_iter()
+                        .map(|(mode, label, id)| {
+                            let selected = self.sort == mode;
+                            div()
+                                .id(id)
+                                .px(px(9.0))
+                                .py(px(4.0))
+                                .rounded_full()
+                                .text_size(px(11.5))
+                                .bg(if selected { t.accent_weak() } else { rgba(0x00000000) })
+                                .text_color(if selected { t.accent_strong() } else { t.text_secondary })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.shade_hover()))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.sort = mode;
+                                    cx.notify();
+                                }))
+                                .child(label)
+                        }),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .h(px(32.0))
+                            .w(px(230.0))
+                            .min_w(px(150.0))
+                            .rounded_full()
+                            .bg(t.shade())
+                            .border_1()
+                            .border_color(t.border)
+                            .pl(px(10.0))
+                            .pr(px(8.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(icon_svg("search", 13.0, t.text_muted))
+                            .child(div().flex_1().min_w(px(0.0)).child(self.search.clone()))
+                            .when(!self.query.is_empty(), |s| {
+                                s.child(
+                                    div()
+                                        .id("lib-search-clear")
+                                        .size(px(20.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded_full()
+                                        .text_color(t.text_muted)
+                                        .cursor_pointer()
+                                        .hover(|h| h.bg(t.shade_strong()).text_color(t.text))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.search.update(cx, |input, cx| {
+                                                input.set_text("", window, cx);
+                                            });
+                                            cx.notify();
+                                        }))
+                                        .child(icon_svg("x", 12.0, t.text_muted)),
                                 )
                             }),
                     ),
@@ -3552,22 +4044,24 @@ impl MainWindow {
 
     fn render_table_header(&self) -> AnyElement {
         let t = self.theme;
-                div()
+        div()
             .flex()
             .items_center()
-            .h(px(32.0))
-            .px(px(10.0))
+            .w_full()
+            .h(px(36.0))
+            .px(px(24.0))
+            .flex_shrink_0()
             .border_b_1()
             .border_color(t.border)
-            .text_size(px(11.5))
+            .text_size(px(11.0))
+            .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.text_muted)
-            .child(div().w(px(38.0)).child("#"))
-            .child(div().flex_1().child("标题"))
-            .child(div().w(px(150.0)).child("歌手"))
-            .child(div().w(px(170.0)).child("专辑"))
+            .child(div().w(px(40.0)).child("#"))
+            .child(div().flex_1().min_w(px(0.0)).child("歌曲"))
+            .child(div().w(px(180.0)).child("专辑"))
+            .child(div().w(px(100.0)).child("音质"))
             .child(div().w(px(64.0)).text_align(gpui::TextAlign::Right).child("时长"))
-            .child(div().w(px(36.0)))
-            .child(div().w(px(36.0)))
+            .child(div().w(px(64.0)).text_align(gpui::TextAlign::Right).child("操作"))
             .into_any_element()
     }
 
@@ -3585,29 +4079,28 @@ impl MainWindow {
         let track_id = track.id;
         let menu_open = self.context_menu == Some(track_id);
         let is_selected = self.selected.contains(&track_id);
-        let title_color = if is_current { t.accent } else { t.text };
-        let subtitle_color = if is_current { t.accent } else { t.text_muted };
+        let title_color = if is_current { t.accent_strong() } else { t.text };
         let cover_path = (!track.cover.is_empty() && std::path::Path::new(&track.cover).is_file())
             .then(|| PathBuf::from(&track.cover));
+        let quality_color = if is_current { t.accent_strong() } else { t.text_muted };
         div()
             .id(SharedString::from(row_id))
             .relative()
+            .w_full()
             .flex()
             .items_center()
-            .h(px(48.0))
-            .px(px(10.0))
+            .h(px(52.0))
+            .px(px(24.0))
             .border_b_1()
             .border_color(t.border)
-            .bg(if is_selected {
-                t.accent_soft
-            } else if is_current {
-                t.bg_active
+            .bg(if is_selected || is_current {
+                t.accent_weak()
             } else {
-                t.bg_elevated
+                rgba(0x00000000)
             })
             .text_size(px(13.0))
             .cursor_pointer()
-            .hover(|s| s.bg(t.bg_hover))
+            .hover(|s| s.bg(t.shade_hover()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.selection_mode {
                     if !this.selected.remove(&track_id) {
@@ -3624,9 +4117,10 @@ impl MainWindow {
             }))
             .child(
                 div()
-                    .w(px(38.0))
+                    .w(px(40.0))
                     .flex()
                     .justify_center()
+                    .text_size(px(11.5))
                     .text_color(if is_current { t.accent } else { t.text_muted })
                     .child(if self.selection_mode {
                         if is_selected { "✓".to_string() } else { "○".to_string() }
@@ -3635,109 +4129,132 @@ impl MainWindow {
                     } else if is_current {
                         "▶".to_string()
                     } else {
-                        format!("{}", index + 1)
+                        format!("{:02}", index + 1)
                     }),
             )
             .child(
                 div()
                     .flex_1()
+                    .min_w(px(0.0))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(10.0))
+                    .pr(px(12.0))
                     .child(if let Some(path) = cover_path.clone() {
                         div()
-                            .size(px(32.0))
-                            .rounded(t.r_sm())
+                            .size(px(34.0))
+                            .flex_shrink_0()
+                            .rounded(px(8.0))
                             .overflow_hidden()
-                            .child(img(path).size(px(32.0)).object_fit(ObjectFit::Cover))
+                            .child(img(path).size(px(34.0)).object_fit(ObjectFit::Cover))
                             .into_any_element()
                     } else {
                         div()
-                            .size(px(32.0))
-                            .rounded(t.r_sm())
-                            .bg(if is_current { t.accent } else { t.accent_soft })
+                            .size(px(34.0))
+                            .flex_shrink_0()
+                            .rounded(px(8.0))
+                            .bg(t.accent_weak())
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_color(if is_current { t.accent_text } else { t.accent })
-                            .text_size(px(14.0))
-                            .child("♪")
+                            .child(icon_svg("music-4", 14.0, t.accent))
                             .into_any_element()
                     })
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.0))
                             .flex()
                             .flex_col()
-                            .gap(px(1.0))
-                            .pr(px(12.0))
-                            .overflow_hidden()
+                            .gap(px(2.0))
                             .child(
                                 div()
                                     .text_size(px(13.0))
+                                    .when(is_current, |s| s.font_weight(FontWeight::SEMIBOLD))
                                     .text_color(title_color)
+                                    .truncate()
                                     .child(track.title.clone()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(subtitle_color)
-                                    .child(track.quality.clone()),
+                                    .text_size(px(11.5))
+                                    .text_color(t.text_muted)
+                                    .truncate()
+                                    .child(track.artist.clone()),
                             ),
                     ),
             )
             .child(
                 div()
-                    .w(px(150.0))
+                    .w(px(180.0))
+                    .pr(px(12.0))
+                    .text_size(px(12.0))
                     .text_color(t.text_secondary)
-                    .child(track.artist.clone()),
-            )
-            .child(
-                div()
-                    .w(px(170.0))
-                    .text_color(t.text_muted)
+                    .truncate()
                     .child(track.album.clone()),
             )
             .child(
                 div()
+                    .w(px(100.0))
+                    .pr(px(10.0))
+                    .text_size(px(11.0))
+                    .text_color(quality_color)
+                    .truncate()
+                    .child(track.quality.clone()),
+            )
+            .child(
+                div()
                     .w(px(64.0))
+                    .text_size(px(12.0))
                     .text_align(gpui::TextAlign::Right)
                     .text_color(t.text_muted)
                     .child(track.duration_text()),
             )
             .child(
                 div()
-                    .w(px(36.0))
+                    .w(px(64.0))
                     .flex()
-                    .justify_center()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(4.0))
                     .child(
                         div()
                             .id(SharedString::from(format!("like-{track_index}")))
+                            .size(px(28.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .text_color(if track.liked { t.danger } else { t.text_muted })
                             .cursor_pointer()
+                            .hover(|s| s.bg(t.shade_hover()))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.toggle_like(track_index);
                                 cx.notify();
                             }))
-                            .child(if track.liked { "♥" } else { "♡" }),
+                            .child(icon_svg(if track.liked { "heart-fill" } else { "heart" }, 13.0, if track.liked { t.danger } else { t.text_muted })),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("more-{track_index}")))
+                            .size(px(28.0))
+                            .rounded(px(8.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(t.text_muted)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.shade_hover()))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.context_menu = if this.context_menu == Some(track_id) {
+                                    None
+                                } else {
+                                    Some(track_id)
+                                };
+                                cx.notify();
+                            }))
+                            .child("⋯"),
                     ),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("more-{track_index}")))
-                    .w(px(36.0))
-                    .flex()
-                    .justify_center()
-                    .text_color(t.text_muted)
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.context_menu = if this.context_menu == Some(track_id) {
-                            None
-                        } else {
-                            Some(track_id)
-                        };
-                        cx.notify();
-                    }))
-                    .child("⋯"),
             )
             .when(menu_open, |this| {
                 this.child(
@@ -3820,58 +4337,71 @@ impl MainWindow {
         let t = self.theme;
         let indices = self.filtered_indices();
         let count = indices.len();
-        if count == 0 {
-            return div()
+        let list_body: AnyElement = if count == 0 {
+            div()
                 .flex()
                 .flex_col()
-                .size_full()
-                .gap_3()
-                .child(self.render_library_header(cx))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .items_center()
-                        .justify_center()
-                        .gap_2()
-                        .child(div().text_size(px(30.0)).text_color(t.text_muted).child("⌕"))
-                        .child(div().text_size(px(14.0)).text_color(t.text_secondary).child("这里还没有内容")),
-                )
-                .into_any_element();
-        }
-        let processor_indices = indices.clone();
+                .flex_1()
+                .min_h(px(0.0))
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(icon_svg("music-4", 30.0, t.text_muted))
+                .child(div().text_size(px(13.0)).text_color(t.text_secondary).child("这里还没有内容"))
+                .into_any_element()
+        } else {
+            let processor_indices = indices.clone();
+            uniform_list(
+                "track-list",
+                count,
+                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                    range
+                        .map(|i| {
+                            let track_index = processor_indices[i];
+                            this.render_track_row(i, track_index, cx)
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .flex_1()
+            .min_h(px(0.0))
+            .into_any_element()
+        };
+        // Original ViewShell: header outside card (px-8 pt-6 pb-4), card wrapper px-6 pb-[86px],
+        // card rounded-3xl glass.track-panel (no 1px border).
         div()
             .flex()
             .flex_col()
             .size_full()
-            .gap_3()
-            .child(self.render_library_header(cx))
             .child(
                 div()
+                    .px(px(32.0))
+                    .pt(px(8.0))
+                    .pb(px(16.0))
+                    .flex_shrink_0()
+                    .child(self.render_library_header(cx)),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h(px(0.0))
                     .flex()
                     .flex_col()
-                    .flex_1()
-                    .bg(t.bg_elevated)
-                    .border_1()
-                    .border_color(t.border)
-                    .rounded(t.r_md())
-                    .overflow_hidden()
-                    .child(self.render_table_header())
+                    .px(px(24.0))
+                    .pb(px(86.0))
                     .child(
-                        uniform_list(
-                            "track-list",
-                            count,
-                            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                                range
-                                    .map(|i| {
-                                        let track_index = processor_indices[i];
-                                        this.render_track_row(i, track_index, cx)
-                                    })
-                                    .collect::<Vec<_>>()
-                            }),
-                        )
-                        .flex_1(),
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_col()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .rounded(px(24.0))
+                            .bg(t.card_glass())
+                            .overflow_hidden()
+                            .when(count > 0, |s| s.child(self.render_table_header()))
+                            .child(list_body),
                     ),
             )
             .into_any_element()
@@ -4232,6 +4762,7 @@ impl MainWindow {
             .gap_3()
             .h(px(56.0))
             .px(px(10.0))
+            .w_full()
             .border_b_1()
             .border_color(t.border)
             .hover(|this| this.bg(t.bg_hover))
@@ -4443,7 +4974,9 @@ impl MainWindow {
         div()
             .flex()
             .flex_col()
-            .size_full()
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
             .gap_3()
             .child(
                 div()
@@ -4455,7 +4988,7 @@ impl MainWindow {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(div().text_size(px(26.0)).text_color(t.text).child("在线曲库"))
+                            .child(div().text_size(px(28.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(t.text).child("在线曲库"))
                             .child(
                                 div()
                                     .text_size(px(11.0))
@@ -4483,6 +5016,13 @@ impl MainWindow {
                                 ui::button("online-refresh", "刷新", t, ui::ButtonKind::Ghost)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.load_online_charts();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                ui::button("online-downloads", "下载管理", t, ui::ButtonKind::Secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.nav = Nav::Downloads;
                                         cx.notify();
                                     })),
                             ),
@@ -4633,7 +5173,7 @@ impl MainWindow {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(26.0)).text_color(t.text).child("下载管理"))
+                    .child(div().text_size(px(28.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(t.text).child("下载管理"))
                     .child(
                         ui::button("dl-refresh", "刷新列表", t, ui::ButtonKind::Secondary)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -4713,7 +5253,7 @@ impl MainWindow {
             .flex_col()
             .size_full()
             .gap_3()
-            .child(div().text_size(px(26.0)).text_color(t.text).child("听歌识曲"))
+            .child(div().text_size(px(28.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(t.text).child("听歌识曲"))
             .child(
                 div()
                     .flex()
@@ -4832,10 +5372,12 @@ impl MainWindow {
             .id("sources-scroll")
             .flex()
             .flex_col()
-            .size_full()
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
             .gap_3()
             .overflow_y_scroll()
-            .child(div().text_size(px(26.0)).text_color(t.text).child("音源与账号"))
+            .child(div().text_size(px(28.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(t.text).child("在线音源"))
             .child(
                 ui::card(t)
                     .p(px(18.0))
@@ -4997,11 +5539,13 @@ impl MainWindow {
             .id("settings-scroll")
             .flex()
             .flex_col()
+            .w_full()
+            .flex_1()
+            .min_h(px(0.0))
             .gap_4()
-            .h_full()
-            .max_w(px(720.0))
+            .pr(px(8.0))
             .overflow_y_scroll()
-            .child(div().text_size(px(26.0)).text_color(t.text).child("设置"))
+            .child(div().text_size(px(28.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(t.text).child("设置"))
             .child(
                 ui::card(t)
                     .p(px(20.0))
@@ -5074,16 +5618,13 @@ impl MainWindow {
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .flex_wrap()
+                                    .max_w(px(360.0))
                                     .children(
                                         [
-                                            0x3b82f6ffu32,
-                                            0x22d3eeff,
-                                            0xd77f95ff,
-                                            0xd6a24aff,
-                                            0x34d399ff,
-                                            0xf97316ff,
-                                            0xa78bfaff,
-                                            0xf43f5eff,
+                                            0xf0a24affu32, 0xe8823fff, 0xe8674aff, 0xd94f6eff, 0xb04a8fff,
+                                            0x8e6fd8ff, 0x6d6ee0ff, 0x3f8fd4ff, 0x3ba6c9ff, 0x3aa896ff,
+                                            0x2f9e7fff, 0x7ba85fff, 0x8f9a4dff, 0x6b7280ff, 0xa83f55ff,
                                         ]
                                         .iter()
                                         .map(|color| {
@@ -5664,39 +6205,57 @@ impl MainWindow {
     }
 
     fn render_content(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if matches!(self.nav, Nav::Library | Nav::Favorites | Nav::Recent | Nav::Playlist(_)) {
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w(px(0.0))
+                .h_full()
+                .child(self.render_library(window, cx))
+                .into_any_element();
+        }
         let body = match self.nav {
-            Nav::Library | Nav::Favorites | Nav::Recent | Nav::Playlist(_) => self.render_library(window, cx),
             Nav::NowPlaying => self.render_now_playing(cx),
             Nav::Settings => self.render_settings(cx),
             Nav::Online => self.render_online(cx),
             Nav::Sources => self.render_sources(cx),
             Nav::Recognize => self.render_recognize(cx),
             Nav::Downloads => self.render_downloads(cx),
+            _ => self.render_library(window, cx),
         };
+        // ViewShell standard card: transparent header space + rounded-3xl glass.track-panel,
+        // bottom padding pb-[86px] leaves room for the floating player capsule.
         div()
             .flex()
             .flex_col()
             .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
             .h_full()
-            .px(px(22.0))
-            .py(px(18.0))
-            .gap_3()
-            .bg(if self.theme.is_liquid() {
-                rgba(0xffffff0a)
-            } else if self.theme.is_sheep() {
-                ui::sheep_tint(self.theme)
-            } else if self.theme.is_skeuo() {
-                rgba(0x00000000)
-            } else {
-                self.theme.bg
-            })
-            .child(body)
+            .pt(px(8.0))
+            .px(px(24.0))
+            .pb(px(86.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .p(px(24.0))
+                    .rounded(px(24.0))
+                    .bg(if self.theme.is_sheep() { ui::sheep_tint(self.theme) } else { self.theme.card_glass() })
+                    .overflow_hidden()
+                    .child(body),
+            )
             .into_any_element()
     }
 
+    /// Original `PlayerBar.tsx` standard: floating rounded-[18px] 64px glass capsule
+    /// positioned `bottom-0 right-0` with outer `px-6 pb-4 pt-1` and `left` following sidebar.
     fn render_player(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-                let track = self.current_track();
+        let track = self.current_track();
         let online = self.online_current.clone();
         let cover_path = if online.is_some() {
             None
@@ -5725,381 +6284,1099 @@ impl MainWindow {
                     ),
                 }
             };
+        let quality_badge: Option<String> = if online.is_some() {
+            online.as_ref().map(|o| if o.vip { "VIP".into() } else { o.source.label().into() })
+        } else {
+            track.and_then(|tr| {
+                if tr.quality.is_empty() {
+                    None
+                } else if tr.quality.chars().count() > 10 || tr.quality.contains("kHz") {
+                    Some("Hi-Res".to_string())
+                } else {
+                    Some(tr.quality.to_string())
+                }
+            })
+        };
+        let has_media = online.is_some() || track.is_some();
         let progress = (self.progress_ms.min(dur) as f32 / dur as f32).clamp(0.0, 1.0);
         let progress_bounds = self.progress_bounds.clone();
-        let volume_bounds = self.volume_bounds.clone();
+        let lyrics_on = self.desktop_lyrics.visible();
+        let speed_label = format!("{:.2}", self.speed)
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+            + "x";
+        let vol_icon = if self.volume <= 0.001 {
+            "volume-x"
+        } else if self.volume < 0.5 {
+            "volume-1"
+        } else {
+            "volume-2"
+        };
+
+        let cover_el: AnyElement = if let Some(path) = cover_path {
+            div()
+                .size(px(44.0))
+                .rounded(px(10.0))
+                .overflow_hidden()
+                .child(img(path).size(px(44.0)).object_fit(ObjectFit::Cover))
+                .into_any_element()
+        } else {
+            div()
+                .size(px(44.0))
+                .rounded(px(10.0))
+                .bg(t.shade())
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(t.text_muted)
+                .child(icon_svg(if has_media { "disc-3" } else { "play" }, 18.0, t.text_muted))
+                .into_any_element()
+        };
+
         div()
-            .flex()
-            .items_center()
-            .h(t.player_h())
-            .w_full()
-            .px(px(16.0))
-            .gap_4()
-            .bg(if t.is_liquid() {
-                linear_gradient(
-                    135.0,
-                    linear_color_stop(t.bg_player, 0.0),
-                    linear_color_stop(rgba(0x22d3ee1f), 1.0),
-                )
-            } else if t.is_skeuo() {
-                linear_gradient(
-                    90.0,
-                    linear_color_stop(t.bg_player, 0.0),
-                    linear_color_stop(t.bg_soft, 1.0),
-                )
-            } else if t.is_sheep() {
-                ui::sheep_tint(t).into()
-            } else {
-                t.bg_player.into()
-            })
-            .border_t_1()
-            .border_color(if t.is_liquid() || t.is_skeuo() { t.border_strong } else { t.border })
+            .absolute()
+            .bottom_0()
+            .right_0()
+            .left(if self.sidebar_open { px(236.0) } else { px(68.0) })
+            .px(px(24.0))
+            .pb(px(16.0))
+            .pt(px(4.0))
             .child(
                 div()
+                    .h(px(64.0))
+                    .w_full()
+                    .rounded(px(18.0))
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .w(px(300.0))
-                    .child(if let Some(path) = cover_path {
+                    .pl(px(20.0))
+                    .pr(px(24.0))
+                    .gap(px(16.0))
+                    .bg(t.bar_bg())
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_lg()
+                    // Left: cover + title/artist + like (w-[clamp(160px,23vw,260px)]).
+                    .child(
                         div()
-                            .id("player-cover")
-                            .size(px(52.0))
-                            .rounded(t.r_md())
-                            .overflow_hidden()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.nav = Nav::NowPlaying;
-                                cx.notify();
-                            }))
-                            .child(img(path).size(px(52.0)).object_fit(ObjectFit::Cover))
-                            .into_any_element()
-                    } else {
-                        div()
-                            .size(px(52.0))
-                            .rounded(t.r_md())
-                            .bg(t.accent_soft)
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .text_size(px(22.0))
-                            .text_color(t.accent)
-                            .child("♪")
-                            .into_any_element()
-                    })
+                            .gap(px(12.0))
+                            .w(px(236.0))
+                            .min_w(px(150.0))
+                            .flex_shrink_0()
+                            .child(
+                                div()
+                                    .id("player-cover")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.nav = if this.nav == Nav::NowPlaying {
+                                            Nav::Library
+                                        } else {
+                                            Nav::NowPlaying
+                                        };
+                                        cx.notify();
+                                    }))
+                                    .child(cover_el),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .justify_center()
+                                    .gap(px(3.0))
+                                    .min_w(px(0.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(t.text)
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .min_w(px(0.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(t.text_muted)
+                                                    .truncate()
+                                                    .child(artist),
+                                            )
+                                            .when(quality_badge.is_some(), |s| {
+                                                s.child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .px(px(5.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(t.accent_weak())
+                                                        .text_color(t.accent_strong())
+                                                        .text_size(px(9.5))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .child(quality_badge.unwrap_or_default()),
+                                                )
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("pl-like")
+                                    .size(px(30.0))
+                                    .rounded(px(8.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(if liked { rgba(0xe0533fff) } else { t.text_muted })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.shade_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(online) = this.online_current.clone() {
+                                            this.like_online_track(online);
+                                        } else if let Some(i) = this.current {
+                                            this.toggle_like(i);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg(if liked { "heart-fill" } else { "heart" }, 16.0, if liked { rgba(0xe0533fff) } else { t.text_muted })),
+                            ),
+                    )
+                    // Center: transport row + Playhead slider (max-w-[540px]).
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .child(div().text_size(px(13.5)).text_color(t.text).child(title))
-                            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(artist)),
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .h_full()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("pl-shuffle")
+                                            .size(px(30.0))
+                                            .rounded(px(9.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(if self.shuffle { t.accent } else { t.text_secondary })
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_shuffle(cx);
+                                            }))
+                                            .child(icon_svg("shuffle", 14.0, if self.shuffle { t.accent } else { t.text_secondary })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pl-prev")
+                                            .size(px(30.0))
+                                            .rounded(px(9.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(t.text)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.shade_hover()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.prev_track();
+                                                cx.notify();
+                                            }))
+                                            .child(icon_svg("skip-back-fill", 15.0, t.text)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pl-back5")
+                                            .size(px(30.0))
+                                            .rounded(px(9.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(t.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.seek_to(this.progress_ms.saturating_sub(5_000));
+                                                cx.notify();
+                                            }))
+                                            .child(icon_svg("rewind-fill", 15.0, t.text_secondary)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pl-play")
+                                            .size(px(38.0))
+                                            .rounded_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(linear_gradient(
+                                                135.0,
+                                                linear_color_stop(t.accent_strong(), 0.0),
+                                                linear_color_stop(t.accent, 1.0),
+                                            ))
+                                            .text_color(t.accent_text)
+                                            .cursor_pointer()
+                                            .hover(|s| s.opacity(0.92))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.toggle_play();
+                                                cx.notify();
+                                            }))
+                                            .child(
+                                                div()
+                                                    .when(!self.playing, |s| s.ml(px(2.0)))
+                                                    .child(icon_svg(if self.playing { "pause-fill" } else { "play-fill" }, 17.0, t.accent_text)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pl-fwd5")
+                                            .size(px(30.0))
+                                            .rounded(px(9.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(t.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.seek_to(this.progress_ms.saturating_add(5_000));
+                                                cx.notify();
+                                            }))
+                                            .child(icon_svg("fast-forward-fill", 15.0, t.text_secondary)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pl-next")
+                                            .size(px(30.0))
+                                            .rounded(px(9.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(t.text)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.shade_hover()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.next_track(false);
+                                                cx.notify();
+                                            }))
+                                            .child(icon_svg("skip-forward-fill", 15.0, t.text)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("pl-repeat")
+                                            .size(px(30.0))
+                                            .rounded(px(9.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_color(if self.repeat || self.repeat_one { t.accent } else { t.text_secondary })
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(t.shade_hover()))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if this.repeat_one {
+                                                    this.repeat_one = false;
+                                                    this.repeat = false;
+                                                    this.show_toast("循环关闭".into());
+                                                } else if this.repeat {
+                                                    this.repeat = false;
+                                                    this.repeat_one = true;
+                                                    this.show_toast("单曲循环".into());
+                                                } else {
+                                                    this.repeat = true;
+                                                    this.show_toast("列表循环".into());
+                                                }
+                                                cx.notify();
+                                            }))
+                                            .child(icon_svg(if self.repeat_one { "repeat-1" } else { "repeat" }, 14.0, if self.repeat || self.repeat_one { t.accent } else { t.text_secondary })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(440.0))
+                                    .max_w(px(540.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .w(px(34.0))
+                                            .text_size(px(11.0))
+                                            .text_color(t.text_muted)
+                                            .text_align(gpui::TextAlign::Right)
+                                            .child(format_time(self.progress_ms)),
+                                    )
+                                    .child(
+                                        div()
+                                            .relative()
+                                            .flex_1()
+                                            .h(px(12.0))
+                                            .flex()
+                                            .items_center()
+                                            .child(
+                                                canvas(
+                                                    move |bounds, _, _| progress_bounds.set(bounds),
+                                                    |_, _, _, _| {},
+                                                )
+                                                .absolute()
+                                                .top_0()
+                                                .left_0()
+                                                .size_full(),
+                                            )
+                                            .child(
+                                                div()
+                                                    .h(px(3.0))
+                                                    .w_full()
+                                                    .rounded_full()
+                                                    .bg(t.shade_strong())
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(relative(progress))
+                                                            .rounded_full()
+                                                            .bg(t.accent),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("seek-hit")
+                                                    .absolute()
+                                                    .top_0()
+                                                    .left_0()
+                                                    .size_full()
+                                                    .bg(rgba(0x00000001))
+                                                    .occlude()
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                                                            this.dragging_progress = true;
+                                                            this.seek_from_x(event.position.x.as_f32());
+                                                            cx.notify();
+                                                        }),
+                                                    )
+                                                    .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                                                        if this.dragging_progress {
+                                                            this.seek_from_x(event.position.x.as_f32());
+                                                            cx.notify();
+                                                        }
+                                                    }))
+                                                    .on_mouse_up(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.dragging_progress = false;
+                                                            cx.notify();
+                                                        }),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(34.0))
+                                            .text_size(px(11.0))
+                                            .text_color(t.text_muted)
+                                            .text_align(gpui::TextAlign::Left)
+                                            .child(format_time(dur)),
+                                    ),
+                            ),
                     )
-                    .child(
-                        ui::icon_button("pl-like", if liked { "♥" } else { "♡" }, t, false, 30.0, 15.0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(online) = this.online_current.clone() {
-                                    this.like_online_track(online);
-                                } else if let Some(i) = this.current {
-                                    this.toggle_like(i);
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .items_center()
-                    .gap_2()
+                    // Right tools: 词 / speed / volume / timer / PiP / queue (gap-2, w-9 h-9).
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap_2()
-                            .child(
-                                ui::icon_button("pl-shuffle", "⇄", t, self.shuffle, 32.0, 14.0)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_shuffle(cx);
-                                    })),
-                            )
-                            .child(
-                                ui::icon_button("pl-prev", "◀", t, false, 34.0, 15.0)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.prev_track();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                ui::icon_button("pl-back10", "«", t, false, 30.0, 13.0)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.seek_to(this.progress_ms.saturating_sub(10_000));
-                                        cx.notify();
-                                    })),
-                            )
+                            .justify_end()
+                            .gap(px(6.0))
+                            .w(px(258.0))
+                            .flex_shrink_0()
                             .child(
                                 div()
-                                    .id("pl-play")
-                                    .size(px(42.0))
-                                    .rounded_full()
-                                    .bg(t.accent)
+                                    .id("pl-lyrics")
+                                    .size(px(36.0))
+                                    .rounded(px(10.0))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_color(t.accent_text)
-                                    .text_size(px(16.0))
+                                    .bg(if lyrics_on { t.accent_weak() } else { rgba(0x00000000) })
+                                    .text_color(if lyrics_on { t.accent } else { t.text_secondary })
+                                    .text_size(px(13.0))
+                                    .font_weight(FontWeight::BOLD)
                                     .cursor_pointer()
-                                    .hover(|s| s.opacity(0.9))
+                                    .hover(|s| s.bg(t.shade_hover()))
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.toggle_play();
+                                        this.toggle_desktop_lyrics(cx);
                                         cx.notify();
                                     }))
-                                    .child(if self.playing { "❚❚" } else { "▶" }),
-                            )
-                            .child(
-                                ui::icon_button("pl-next", "▶", t, false, 34.0, 15.0)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.next_track(false);
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                ui::icon_button("pl-fwd10", "»", t, false, 30.0, 13.0)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.seek_to(this.progress_ms.saturating_add(10_000));
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                ui::icon_button("pl-repeat", if self.repeat_one { "↻¹" } else { "↻" }, t, self.repeat || self.repeat_one, 32.0, 14.0)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if this.repeat_one {
-                                            this.repeat_one = false;
-                                            this.repeat = false;
-                                            this.show_toast("循环关闭".into());
-                                        } else if this.repeat {
-                                            this.repeat = false;
-                                            this.repeat_one = true;
-                                            this.show_toast("单曲循环".into());
-                                        } else {
-                                            this.repeat = true;
-                                            this.show_toast("列表循环".into());
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .w_full()
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(t.text_muted)
-                                    .child(format_time(self.progress_ms)),
+                                    .child("词"),
                             )
                             .child(
                                 div()
-                                    .relative()
-                                    .flex_1()
-                                    .h(px(12.0))
+                                    .id("pl-speed")
+                                    .w(px(38.0))
+                                    .h(px(36.0))
+                                    .rounded(px(10.0))
                                     .flex()
                                     .items_center()
-                                    .child(
-                                        canvas(
-                                            move |bounds, _, _| progress_bounds.set(bounds),
-                                            |_, _, _, _| {},
-                                        )
-                                        .absolute()
-                                        .top_0()
-                                        .left_0()
-                                        .size_full(),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(4.0))
-                                            .w_full()
-                                            .rounded_full()
-                                            .bg(t.bg_soft)
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative(progress))
-                                                    .rounded_full()
-                                                    .bg(t.accent),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("seek-hit")
-                                            .absolute()
-                                            .top_0()
-                                            .left_0()
-                                            .size_full()
-                                            .bg(rgba(0x00000001))
-                                            .occlude()
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
-                                                    this.dragging_progress = true;
-                                                    this.seek_from_x(event.position.x.as_f32());
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                                                if this.dragging_progress {
-                                                    this.seek_from_x(event.position.x.as_f32());
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .on_mouse_up(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.dragging_progress = false;
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                    ),
+                                    .justify_center()
+                                    .text_color(if (self.speed - 1.0).abs() > 0.001 { t.accent } else { t.text_secondary })
+                                    .text_size(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.shade_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.cycle_speed();
+                                        cx.notify();
+                                    }))
+                                    .child(speed_label),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .text_color(t.text_muted)
-                                    .child(format_time(dur)),
+                                    .id("pl-vol")
+                                    .size(px(36.0))
+                                    .rounded(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(if self.vol_popover_open { t.accent_weak() } else { rgba(0x00000000) })
+                                    .text_color(if self.vol_popover_open { t.accent } else { t.text_secondary })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.shade_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.vol_popover_open = !this.vol_popover_open;
+                                        this.sleep_menu_open = false;
+                                        this.queue_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg(vol_icon, 15.0, if self.vol_popover_open { t.accent } else { t.text_secondary })),
+                            )
+                            .child(
+                                div()
+                                    .id("pl-sleep")
+                                    .size(px(36.0))
+                                    .rounded(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(if self.sleep_menu_open { t.accent_weak() } else { rgba(0x00000000) })
+                                    .text_color(if self.sleep_menu_open || self.sleep_deadline.is_some() { t.accent } else { t.text_secondary })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.shade_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sleep_menu_open = !this.sleep_menu_open;
+                                        this.vol_popover_open = false;
+                                        this.queue_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg("timer", 15.0, if self.sleep_menu_open || self.sleep_deadline.is_some() { t.accent } else { t.text_secondary })),
+                            )
+                            .child(
+                                div()
+                                    .id("pl-mini")
+                                    .size(px(36.0))
+                                    .rounded(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(t.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_mini(window, cx);
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg("picture-in-picture-2", 16.0, t.text_secondary)),
+                            )
+                            .child(
+                                div()
+                                    .id("pl-queue")
+                                    .relative()
+                                    .size(px(36.0))
+                                    .rounded(px(10.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .bg(if self.queue_open { t.accent_weak() } else { rgba(0x00000000) })
+                                    .text_color(if self.queue_open { t.accent } else { t.text_secondary })
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.shade_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.queue_open = !this.queue_open;
+                                        this.vol_popover_open = false;
+                                        this.sleep_menu_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg("list-music", 16.0, if self.queue_open { t.accent } else { t.text_secondary }))
+                                    .when(self.queue.len() > 1, |s| {
+                                        s.child(
+                                            div()
+                                                .absolute()
+                                                .top(px(0.0))
+                                                .right(px(-1.0))
+                                                .text_size(px(9.0))
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_color(t.accent)
+                                                .child(if self.queue.len() > 99 { "99+".to_string() } else { self.queue.len().to_string() }),
+                                        )
+                                    }),
                             ),
                     ),
             )
+            .into_any_element()
+    }
+
+    /// Skin & appearance picker opened from the sidebar `皮肤` button (original SkinPicker modal).
+    fn render_skin_picker_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let solid_card = gpui::Rgba { r: t.bg_elevated.r, g: t.bg_elevated.g, b: t.bg_elevated.b, a: 1.0 };
+        // Original theme.ts ACCENTS presets (RGBA with ff alpha for gpui::rgba).
+        const ACCENTS: [u32; 15] = [
+            0xf0a24aff, 0xe8823fff, 0xe8674aff, 0xd94f6eff, 0xb04a8fff,
+            0x8e6fd8ff, 0x6d6ee0ff, 0x3f8fd4ff, 0x3ba6c9ff, 0x3aa896ff,
+            0x2f9e7fff, 0x7ba85fff, 0x8f9a4dff, 0x6b7280ff, 0xa83f55ff,
+        ];
+
+        let mut swatches: Vec<AnyElement> = Vec::new();
+        for color in ACCENTS {
+            let active = self.theme.accent_custom == Some(color);
+            swatches.push(
+                div()
+                    .id(SharedString::from(format!("skin-acc-{color:08x}")))
+                    .size(px(24.0))
+                    .rounded_full()
+                    .bg(rgba(color))
+                    .border_2()
+                    .border_color(if active { t.text } else { rgba(0x00000000) })
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(0.85))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_accent(Some(color));
+                        cx.notify();
+                    }))
+                    .into_any_element(),
+            );
+        }
+
+        let mut skin_tiles: Vec<AnyElement> = Vec::new();
+        for skin in Skin::ALL {
+            let skin = skin;
+            let (from, to) = skin.colors();
+            let active = self.theme.skin == Some(skin) && self.custom_skin.is_none();
+            let (bytes, format) = assets::skin_art(skin);
+            let image = self.cached_image(&assets::skin_thumb_key(skin), format, bytes);
+            skin_tiles.push(
+                div()
+                    .id(SharedString::from(format!("sp-skin-{}", skin.key())))
+                    .w(px(138.0))
+                    .h(px(64.0))
+                    .rounded(px(10.0))
+                    .overflow_hidden()
+                    .relative()
+                    .flex_shrink_0()
+                    .border_2()
+                    .border_color(if active { t.accent } else { t.border })
+                    .bg(linear_gradient(
+                        135.0,
+                        linear_color_stop(rgba(from), 0.0),
+                        linear_color_stop(rgba(to), 1.0),
+                    ))
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.set_skin(Some(skin));
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .absolute()
+                            .size_full()
+                            .child(img(ImageSource::Image(image)).size_full().object_fit(ObjectFit::Cover)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left_0()
+                            .right_0()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .bg(rgba(0x00000066))
+                            .text_size(px(11.0))
+                            .text_color(rgba(0xffffffee))
+                            .child(skin.label()),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(0x00000066))
+            .flex()
+            .items_center()
+            .justify_center()
             .child(
                 div()
+                    .w(px(660.0))
+                    .p(px(20.0))
+                    .rounded(px(16.0))
+                    .bg(solid_card)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_lg()
                     .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .w(px(370.0))
+                    .flex_col()
+                    .gap(px(14.0))
                     .child(
                         div()
-                            .flex()
-                            .items_end()
-                            .gap(px(1.0))
-                            .h(px(18.0))
-                            .children((0..12).map(|i| {
-                                let value = self.spectrum.get(i * 3).copied().unwrap_or(0.0).clamp(0.0, 1.0);
-                                div()
-                                    .w(px(2.5))
-                                    .h(px(3.0 + value * 15.0))
-                                    .rounded_full()
-                                    .bg(t.accent)
-                            }))
-                            .into_any_element()
-                    )
-                    .child(
-                        ui::button("pl-speed", format!("{:.2}×", self.speed), t, ui::ButtonKind::Ghost)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.cycle_speed();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        ui::icon_button("pl-vol", if self.volume <= 0.001 { "🔇" } else { "🔊" }, t, false, 30.0, 13.0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.volume > 0.001 {
-                                    this.last_volume = this.volume;
-                                    this.change_volume(0.0);
-                                } else {
-                                    this.change_volume(this.last_volume.max(0.05));
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .w(px(80.0))
-                            .h(px(14.0))
                             .flex()
                             .items_center()
+                            .justify_between()
                             .child(
-                                canvas(
-                                    move |bounds, _, _| volume_bounds.set(bounds),
-                                    |_, _, _, _| {},
-                                )
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .size_full(),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .text_size(px(17.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(t.text)
+                                    .child(icon_svg("palette", 18.0, t.accent))
+                                    .child("皮肤与外观"),
                             )
                             .child(
                                 div()
-                                    .h(px(4.0))
-                                    .w_full()
-                                    .rounded_full()
-                                    .bg(t.bg_soft)
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(self.volume))
-                                            .rounded_full()
-                                            .bg(t.text_secondary),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .id("volume-hit")
-                                    .absolute()
-                                    .top_0()
-                                    .left_0()
-                                    .size_full()
-                                    .bg(rgba(0x00000001))
-                                    .occlude()
+                                    .id("skin-picker-close")
+                                    .size(px(30.0))
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(t.text_muted)
                                     .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
-                                            this.dragging_volume = true;
-                                            this.volume_from_x(event.position.x.as_f32());
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
-                                        if this.dragging_volume {
-                                            this.volume_from_x(event.position.x.as_f32());
-                                            cx.notify();
-                                        }
+                                    .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.skin_picker_open = false;
+                                        cx.notify();
                                     }))
-                                    .on_mouse_up(
-                                        MouseButton::Left,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.dragging_volume = false;
-                                            cx.notify();
-                                        }),
-                                    ),
+                                    .child(icon_svg("x", 15.0, t.text_muted)),
                             ),
                     )
                     .child(
-                        ui::icon_button("pl-mini", "◱", t, self.mini_mode, 30.0, 13.0)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_mini(window, cx);
-                                cx.notify();
-                            })),
+                        div()
+                            .id("skin-picker-scroll")
+                            .flex()
+                            .flex_col()
+                            .gap(px(16.0))
+                            .max_h(px(430.0))
+                            .overflow_y_scroll()
+                            .pr(px(4.0))
+                            // Style + light/dark.
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(div().text_size(px(13.0)).text_color(t.text_secondary).child("界面风格"))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .children(ThemeStyle::ALL.iter().map(|style| {
+                                                let style = *style;
+                                                div()
+                                                    .id(SharedString::from(format!("sp-style-{}", style.label())))
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                                        this.set_theme_style(style);
+                                                        cx.notify();
+                                                    }))
+                                                    .child(ui::chip(style.label(), t, self.theme.style == style))
+                                            }))
+                                            .child(
+                                                div()
+                                                    .id("sp-toggle-kind")
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.theme = this.theme.toggle();
+                                                        this.theme.save();
+                                                        cx.notify();
+                                                    }))
+                                                    .child(ui::chip(
+                                                        if self.theme.kind == ThemeKind::Dark { "深色模式" } else { "浅色模式" },
+                                                        t,
+                                                        false,
+                                                    )),
+                                            ),
+                                    ),
+                            )
+                            .child(ui::divider(t))
+                            // Accent swatches.
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(div().text_size(px(13.0)).text_color(t.text_secondary).child("主题色"))
+                                            .child(
+                                                div()
+                                                    .id("sp-acc-reset")
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(6.0))
+                                                    .text_size(px(11.5))
+                                                    .text_color(if self.theme.accent_custom.is_none() { t.accent_strong() } else { t.text_muted })
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(t.shade_hover()))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.set_accent(None);
+                                                        cx.notify();
+                                                    }))
+                                                    .child("默认琥珀"),
+                                            ),
+                                    )
+                                    .child(div().flex().flex_wrap().gap(px(10.0)).children(swatches)),
+                            )
+                            .child(ui::divider(t))
+                            // Skins.
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(div().text_size(px(13.0)).text_color(t.text_secondary).child("皮肤壁纸"))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(10.0))
+                                                    .child(
+                                                        div()
+                                                            .id("sp-skin-none")
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.set_skin(None);
+                                                                cx.notify();
+                                                            }))
+                                                            .child(ui::chip("无皮肤", t, self.theme.skin.is_none() && self.custom_skin.is_none())),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("sp-skin-fx")
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.toggle_skin_fx();
+                                                                cx.notify();
+                                                            }))
+                                                            .child(ui::chip(if self.fx_enabled { "音频律动：开" } else { "音频律动：关" }, t, self.fx_enabled)),
+                                                    ),
+                                            ),
+                                    )
+                                    .child(div().flex().flex_wrap().gap(px(10.0)).children(skin_tiles))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .flex_wrap()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(div().mr(px(4.0)).text_size(px(12.0)).text_color(t.text_muted).child("皮肤不透明度"))
+                                                    .children([40u8, 60, 70, 85, 100].iter().map(|opacity| {
+                                                        let value = *opacity;
+                                                        div()
+                                                            .id(SharedString::from(format!("sp-opacity-{value}")))
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.set_skin_opacity(value);
+                                                                cx.notify();
+                                                            }))
+                                                            .child(ui::chip(format!("{value}%"), t, self.skin_opacity == value))
+                                                    })),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_2()
+                                                    .child(
+                                                        ui::button("sp-custom", "自定义图片", t, ui::ButtonKind::Secondary)
+                                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                                this.choose_custom_skin();
+                                                                cx.notify();
+                                                            })),
+                                                    )
+                                                    .when(self.custom_skin.is_some(), |s| {
+                                                        s.child(
+                                                            ui::button("sp-custom-clear", "清除图片", t, ui::ButtonKind::Ghost)
+                                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                                    this.clear_custom_skin();
+                                                                    cx.notify();
+                                                                })),
+                                                        )
+                                                    }),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_quick_search_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let solid_card = gpui::Rgba { r: t.bg_elevated.r, g: t.bg_elevated.g, b: t.bg_elevated.b, a: 1.0 };
+        let q = self.quick_search_query.trim().to_lowercase();
+        let q_display = self.quick_search_query.trim().to_string();
+        let mut matches: Vec<(usize, SharedString, SharedString)> = Vec::new();
+        for (index, track) in self.data.tracks.iter().enumerate() {
+            if track.missing {
+                continue;
+            }
+            if q.is_empty()
+                || track.title.to_lowercase().contains(&q)
+                || track.artist.to_lowercase().contains(&q)
+                || track.album.to_lowercase().contains(&q)
+            {
+                matches.push((index, track.title.clone(), track.artist.clone()));
+                if matches.len() >= 8 {
+                    break;
+                }
+            }
+        }
+        let list: AnyElement = if matches.is_empty() {
+            div()
+                .py(px(26.0))
+                .flex()
+                .justify_center()
+                .text_size(px(12.5))
+                .text_color(t.text_muted)
+                .child("本地曲库中未找到匹配曲目")
+                .into_any_element()
+        } else {
+            div()
+                .flex()
+                .flex_col()
+                .p(px(6.0))
+                .children(matches.into_iter().map(|(index, title, artist)| {
+                    div()
+                        .id(SharedString::from(format!("qs-hit-{index}")))
+                        .h(px(44.0))
+                        .px(px(12.0))
+                        .rounded(px(10.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(10.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.shade_hover()))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.play_index(index);
+                            this.quick_search_open = false;
+                            cx.notify();
+                        }))
+                        .child(div().text_color(t.accent).child(icon_svg("music-4", 15.0, t.accent)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .flex()
+                                .flex_col()
+                                .child(div().text_size(px(13.0)).text_color(t.text).truncate().child(title))
+                                .child(div().text_size(px(11.0)).text_color(t.text_muted).truncate().child(artist)),
+                        )
+                        .child(div().text_size(px(11.0)).text_color(t.accent_strong()).child("播放"))
+                }))
+                .into_any_element()
+        };
+
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(0x00000055))
+            .flex()
+            .flex_col()
+            .items_center()
+            .pt(px(84.0))
+            .child(
+                div()
+                    .w(px(580.0))
+                    .rounded(px(16.0))
+                    .bg(solid_card)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_lg()
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .h(px(52.0))
+                            .px(px(16.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .border_b_1()
+                            .border_color(t.border)
+                            .child(icon_svg("search", 16.0, t.accent))
+                            .child(div().flex_1().min_w(px(0.0)).child(self.quick_search.clone()))
+                            .child(
+                                div()
+                                    .id("qs-close")
+                                    .size(px(28.0))
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(t.text_muted)
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.quick_search_open = false;
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg("x", 14.0, t.text_muted)),
+                            ),
                     )
                     .child(
-                        ui::icon_button("pl-sleep", "☾", t, self.sleep_deadline.is_some(), 30.0, 14.0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.sleep_menu_open = !this.sleep_menu_open;
-                                cx.notify();
-                            })),
+                        div()
+                            .px(px(16.0))
+                            .pt(px(10.0))
+                            .pb(px(2.0))
+                            .text_size(px(11.0))
+                            .text_color(t.text_muted)
+                            .child(if q_display.is_empty() { "本地曲库".to_string() } else { format!("本地匹配（最多显示 8 首）") }),
+                    )
+                    .child(list)
+                    .child(
+                        div()
+                            .px(px(14.0))
+                            .py(px(10.0))
+                            .bg(t.shade())
+                            .border_t_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(div().text_size(px(11.0)).text_color(t.text_muted).child("点击结果直接播放 · Esc 关闭"))
+                            .child(
+                                div()
+                                    .id("qs-online")
+                                    .h(px(30.0))
+                                    .px(px(12.0))
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .bg(t.accent_weak())
+                                    .text_color(t.accent_strong())
+                                    .text_size(px(12.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.85))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let q = this.quick_search_query.trim().to_string();
+                                        this.quick_search_open = false;
+                                        this.nav = Nav::Online;
+                                        this.online_section = OnlineSection::Search;
+                                        if !q.is_empty() {
+                                            this.online_query = q.clone();
+                                            this.online_search.update(cx, |input, cx| {
+                                                input.set_text(&q, window, cx);
+                                            });
+                                            this.run_online_search();
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg("cloud", 13.0, t.accent_strong()))
+                                    .child(if q_display.is_empty() { "前往在线曲库".to_string() } else { format!("在线搜索「{q_display}」") }),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn render_new_playlist_modal(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let solid_card = gpui::Rgba { r: t.bg_elevated.r, g: t.bg_elevated.g, b: t.bg_elevated.b, a: 1.0 };
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .bg(rgba(0x00000055))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .w(px(380.0))
+                    .p(px(20.0))
+                    .rounded(px(16.0))
+                    .bg(solid_card)
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow_lg()
+                    .flex()
+                    .flex_col()
+                    .gap(px(16.0))
+                    .child(div().text_size(px(16.0)).font_weight(FontWeight::BOLD).text_color(t.text).child("新建歌单"))
+                    .child(
+                        div()
+                            .h(px(38.0))
+                            .px(px(10.0))
+                            .rounded(px(10.0))
+                            .bg(t.shade())
+                            .border_1()
+                            .border_color(t.border)
+                            .flex()
+                            .items_center()
+                            .child(div().flex_1().min_w(px(0.0)).child(self.playlist_input.clone())),
                     )
                     .child(
-                        ui::icon_button("pl-queue", "☰", t, self.queue_open, 30.0, 14.0)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.queue_open = !this.queue_open;
-                                cx.notify();
-                            })),
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap_2()
+                            .child(
+                                ui::button("np-cancel", "取消", t, ui::ButtonKind::Ghost)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.new_playlist_open = false;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                ui::button("np-create", "创建", t, ui::ButtonKind::Primary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let name = this.playlist_input.read(cx).text().to_string();
+                                        this.create_playlist_named(&name, cx);
+                                    })),
+                            ),
                     ),
             )
             .into_any_element()
@@ -6107,7 +7384,12 @@ impl MainWindow {
 
     fn render_overlays(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let modal_open = self.import_modal || self.tag_modal.is_some() || self.online_qr.is_some();
+        let modal_open = self.import_modal
+            || self.tag_modal.is_some()
+            || self.online_qr.is_some()
+            || self.skin_picker_open
+            || self.quick_search_open
+            || self.new_playlist_open;
         let mut root = if modal_open {
             div().absolute().top_0().left_0().size_full()
         } else {
@@ -6127,12 +7409,143 @@ impl MainWindow {
                 .priority(50),
             );
         }
+        if self.vol_popover_open {
+            let volume_bounds = self.volume_bounds.clone();
+            root = root.child(
+                deferred(
+                    div()
+                        .absolute()
+                        .bottom(px(88.0))
+                        .right(px(88.0))
+                        .w(px(220.0))
+                        .p(px(14.0))
+                        .rounded(px(14.0))
+                        .bg(t.bar_bg())
+                        .border_1()
+                        .border_color(t.border)
+                        .shadow_lg()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.0))
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.vol_popover_open = false;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(div().text_size(px(12.5)).text_color(t.text).child("音量"))
+                                .child(div().text_size(px(11.5)).text_color(t.text_muted).child(format!("{}%", (self.volume * 100.0).round() as u32))),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .id("vol-mute")
+                                        .size(px(28.0))
+                                        .rounded(px(8.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(t.text_secondary)
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.shade_hover()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.volume > 0.001 {
+                                                this.last_volume = this.volume;
+                                                this.change_volume(0.0);
+                                            } else {
+                                                this.change_volume(this.last_volume.max(0.05));
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(icon_svg(if self.volume <= 0.001 { "volume-x" } else { "volume-2" }, 15.0, t.text_secondary)),
+                                )
+                                .child(
+                                    div()
+                                        .relative()
+                                        .flex_1()
+                                        .h(px(16.0))
+                                        .flex()
+                                        .items_center()
+                                        .child(
+                                            canvas(
+                                                move |bounds, _, _| volume_bounds.set(bounds),
+                                                |_, _, _, _| {},
+                                            )
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .size_full(),
+                                        )
+                                        .child(
+                                            div()
+                                                .h(px(4.0))
+                                                .w_full()
+                                                .rounded_full()
+                                                .bg(t.shade_strong())
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(self.volume))
+                                                        .rounded_full()
+                                                        .bg(t.accent),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("volume-hit")
+                                                .absolute()
+                                                .top_0()
+                                                .left_0()
+                                                .size_full()
+                                                .bg(rgba(0x00000001))
+                                                .occlude()
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                                                        this.dragging_volume = true;
+                                                        this.volume_from_x(event.position.x.as_f32());
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                                                    if this.dragging_volume {
+                                                        this.volume_from_x(event.position.x.as_f32());
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .on_mouse_up(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.dragging_volume = false;
+                                                        cx.notify();
+                                                    }),
+                                                ),
+                                        ),
+                                ),
+                        ),
+                )
+                .priority(62),
+            );
+        }
         if self.sleep_menu_open {
             root = root.child(
                 deferred(
-                    anchored()
-                        .anchor(Anchor::BottomRight)
-                        .snap_to_window_with_margin(px(24.0))
+                    div()
+                        .absolute()
+                        .bottom(px(88.0))
+                        .right(px(110.0))
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.sleep_menu_open = false;
+                            cx.notify();
+                        }))
                         .child(
                             ui::card(t)
                                 .w(px(200.0))
@@ -6223,9 +7636,14 @@ impl MainWindow {
             }
             root = root.child(
                 deferred(
-                    anchored()
-                        .anchor(Anchor::BottomRight)
-                        .snap_to_window_with_margin(px(24.0))
+                    div()
+                        .absolute()
+                        .bottom(px(88.0))
+                        .right(px(24.0))
+                        .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                            this.queue_open = false;
+                            cx.notify();
+                        }))
                         .child(
                             ui::card(t)
                                 .w(px(340.0))
@@ -6617,6 +8035,21 @@ impl MainWindow {
                 .priority(85),
             );
         }
+        if self.skin_picker_open {
+            root = root.child(
+                deferred(self.render_skin_picker_modal(cx)).priority(76),
+            );
+        }
+        if self.quick_search_open {
+            root = root.child(
+                deferred(self.render_quick_search_modal(cx)).priority(88),
+            );
+        }
+        if self.new_playlist_open {
+            root = root.child(
+                deferred(self.render_new_playlist_modal(cx)).priority(89),
+            );
+        }
         root.into_any_element()
     }
 }
@@ -6641,6 +8074,11 @@ fn decode_qr_image(data_url: &str) -> Option<PathBuf> {
 fn format_time(ms: u64) -> String {
     let total = ms / 1000;
     format!("{:02}:{:02}", total / 60, total % 60)
+}
+
+/// Lucide SVG icon using GPUI's alpha-mask tinting (inherits parent `text_color`).
+fn icon_svg(name: &str, size: f32, color: gpui::Rgba) -> AnyElement {
+    svg().data(assets::icon(name)).size(px(size)).text_color(color).into_any_element()
 }
 
 fn now_secs() -> i64 {
@@ -6814,6 +8252,7 @@ impl Render for MainWindow {
             .flex_col()
             .size_full()
             .bg(t.background())
+                        .font_family("sans-serif")
             .text_color(t.text)
             .key_context("RGmusic")
             .track_focus(&self.focus_handle)
@@ -6824,22 +8263,39 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::on_volume_down))
             .on_action(cx.listener(Self::on_toggle_sidebar))
             .on_action(cx.listener(Self::on_focus_search))
+            .on_action(cx.listener(Self::on_open_quick_search))
             .on_action(cx.listener(Self::on_settings))
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_quit))
             .child(self.render_background_art())
             .child(self.render_visual_fx())
-            .child(self.render_titlebar(cx))
+            // Original root shell: h-3 (12px) top drag spacer, then flex-1 row [Sidebar + main].
+            // Titlebar and floating PlayerBar are absolute overlays outside layout flow.
+            .child({
+                let drag_area = div()
+                    .id("top-drag-spacer")
+                    .w_full()
+                    .h(px(12.0))
+                    .flex_shrink_0()
+                    .window_control_area(WindowControlArea::Drag);
+                #[cfg(not(windows))]
+                let drag_area = drag_area.on_mouse_down(MouseButton::Left, |_, window, _| {
+                    window.start_window_move();
+                });
+                drag_area
+            })
             .child(
                 div()
                     .flex()
                     .flex_row()
                     .flex_1()
+                    .min_h(px(0.0))
                     .overflow_hidden()
-                    .when(self.sidebar_open, |this| this.child(self.render_sidebar(cx)))
+                    .child(self.render_sidebar(window, cx))
                     .child(self.render_content(window, cx)),
             )
+            .child(self.render_titlebar(window, cx))
             .child(self.render_player(cx))
             .child(self.render_overlays(cx))
             .into_any_element()
