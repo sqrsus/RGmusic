@@ -4,14 +4,6 @@
 
 ![Release](https://img.shields.io/badge/release-v0.6.0-f0a24a) ![Rust](https://img.shields.io/badge/Rust-1.87%2B-DEA584?logo=rust&logoColor=white) ![GPUI](https://img.shields.io/badge/GPUI-0.3-9CA2F3) ![Platform](https://img.shields.io/badge/platform-Windows-0078D6) ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 
-![RGmusic v0.6.0 四套界面风格展示](docs/images/themes-showcase-zh.webp)
-
-### 🐏 丁未祥羊 · 双模式动态主题
-
-浅色 **「丁未 · 朱梅迎春」** 与深色 **「丁未 · 青玉踏月」** 定制主题，融合东方山水原画与细金纹路；播放页配备星仪玉盘、踏云祥羊与振翅飞鹤，随引擎 FFT 音频能量实时律动，并支持独立动效开关。
-
-![丁未祥羊 · 浅色与深色双模式展示](docs/images/sheep-dual-zh.webp)
-
 ## ✨ 功能特性
 
 ![RGmusic 核心功能全景图](docs/images/features-overview-zh.png)
