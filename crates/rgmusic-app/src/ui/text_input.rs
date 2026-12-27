@@ -699,6 +699,7 @@ impl Render for TextInput {
         let submit_weak = cx.entity().downgrade();
         div()
             .flex()
+            .w_full()
             .key_context("TextInput")
             .track_focus(&self.focus_handle(cx))
             .cursor(CursorStyle::IBeam)

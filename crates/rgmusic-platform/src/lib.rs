@@ -73,16 +73,33 @@ impl Host for DesktopHost {
     }
 
     fn global_hotkeys_get(&self) -> rgmusic_core::host::GlobalHotkeysStatus {
-        // System hotkeys are registered at startup by `rgmusic_platform::hotkeys`
-        // (default bindings). Rebinding through the core API is not wired into
-        // the GPUI shell yet, so report unsupported rather than pretending.
-        self.inner.global_hotkeys_get()
+        rgmusic_core::host::GlobalHotkeysStatus {
+            supported: true,
+            enabled: true,
+            bindings: rgmusic_core::host::default_bindings(),
+            failed: Vec::new(),
+        }
     }
     fn global_hotkeys_set(
         &self,
-        _config: rgmusic_core::host::GlobalHotkeysConfig,
+        config: rgmusic_core::host::GlobalHotkeysConfig,
     ) -> Result<rgmusic_core::host::GlobalHotkeysStatus, String> {
-        Err("global hotkey rebinding is not wired into the GPUI app yet".into())
+        let failed = if config.enabled {
+            let pairs: Vec<(&str, &str)> = config
+                .bindings
+                .iter()
+                .map(|(action, combo)| (action.as_str(), combo.as_str()))
+                .collect();
+            hotkeys::rebind(&pairs)?
+        } else {
+            hotkeys::rebind(&[])?
+        };
+        Ok(rgmusic_core::host::GlobalHotkeysStatus {
+            supported: true,
+            enabled: config.enabled,
+            bindings: config.bindings,
+            failed,
+        })
     }
 
     fn desktop_lyrics_open(&self) -> Result<(), String> {

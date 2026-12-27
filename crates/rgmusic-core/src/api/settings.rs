@@ -460,7 +460,9 @@ pub async fn global_hotkeys_get(
 ) -> Result<crate::host::GlobalHotkeysStatus, String> {
     let mut status = core.host.global_hotkeys_get();
     let conn = core.db.lock();
-    status.enabled = db::get_setting(&conn, "global_hotkeys_enabled").as_deref() == Some("true");
+    status.enabled = db::get_setting(&conn, "global_hotkeys_enabled")
+            .map(|s| s != "false")
+            .unwrap_or(true);
     if let Some(raw) = db::get_setting(&conn, "global_hotkeys_map") {
         if let Ok(parsed) =
             serde_json::from_str::<std::collections::HashMap<String, String>>(&raw)

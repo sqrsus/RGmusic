@@ -165,3 +165,39 @@
 4. Python 修改项目源码必须显式 `io.open(path, "r"/"w", encoding="utf-8", newline="")`，并对每处替换断言命中次数；改完用 Grep 或编译复核。严禁用 PowerShell 5.1 的 `Get-Content -Raw` + `Set-Content` 改 UTF-8 中文源码（GBK 解码会不可逆毁损中文）。
 5. 修改文件前先备份原件到独立备份目录；交叉编译 Windows 便携包输出到新目录（带 commit 短哈希命名），不覆盖可能正被用户运行锁定的旧 exe。
 6. 提交前检查 `git status --short` 与 `git diff --stat`，只暂存预期源码/文档文件；推送通过 `ssh.github.com:443`（见 `~/.ssh/config` 中 `github.com` 的 Host 映射），推送后用 `git ls-remote` 核对远端 SHA 与本地 `HEAD` 一致，并执行 `git update-ref refs/remotes/origin/main` 同步远端跟踪引用。
+
+
+---
+
+---
+
+## 八、全局热键录制吞键、弹窗错位与无头持久化测试
+
+### 8.1 录制快捷键时按下已有全局组合键被 OS 吞掉（且误触发原动作）
+
+- 现象：录制弹窗已打开，按 `Ctrl+Alt+P` 时弹窗完全收不到 `KeyDownEvent`，反而触发播放/暂停。
+- 原因：全局热键服务已通过 X11 `XGrabKey`（Windows 为 `RegisterHotKey`）注册该组合；按键由 X 服务器按被动捕获派发给热键客户端连接，不进入应用窗口队列。仅靠元素 `on_key_down` 无论捕获阶段多早都收不到。
+- 正确做法：
+  - 热键线程增加非阻塞 `Suspend(bool)` 指令（`set_suspended` 不带 reply 同步等待，UI 线程可安全调用）：挂起时注销全部已注册热键但保留内存映射表；挂起期间的 `Apply` 只更新内存映射，恢复时统一注册最新映射。这样「恢复挂起」与异步 `global_hotkeys_set` 的先后顺序都收敛到最新配置。
+  - 录制状态由 `tick()` 监视并与 `hotkeys_suspended` 差量同步，保证取消、Esc、应用成功、关闭弹窗等任意退出路径都能恢复全局热键。
+  - 按键事件挂在主根节点 `capture_key_down`（只要 `hotkey_capture.is_some()` 就处理并 `stop_propagation()`），不依赖录制卡片是否恰好持有 focus；过滤 `event.is_held`、纯修饰键和 `Esc`，普通字母/数字强制要求修饰键（F1~F12 除外）。
+
+### 8.2 弹窗卡在顶部/点外部不关闭：零尺寸父容器包 `absolute().size_full()`
+
+- 现象：`render_extra_modals` 用一个裸 `div()` 包住多个弹窗再塞进 `render_overlays`，结果模态卡片居中在 `(0,0)`（上半截裁切到窗口外），`size_full()` 遮罩尺寸为 0，点击穿透到底层页面切换导航。
+- 根因：裸 `div()` 子节点在非定位流中尺寸塌缩为 0，子级 `absolute + size_full` 与居中布局相对错误包含块计算。
+- 正确做法：各模态根节点保持 `div().absolute().top_0().left_0().size_full()`，逐个以 `deferred(modal).priority(...)` 直接挂到 `render_overlays` 根下（参照 `lib-import` 弹窗），并在 `on_close_overlay`（Esc）里统一清理弹窗状态与根焦点恢复。
+- 同类问题：自定义右键菜单禁止写死 `.top(px(48)).left(px(40))`；右键回调用 `ev.position` 取窗口坐标并做边缘 clamp。
+
+### 8.3 `TextInput` 在 `items_center` 容器里点击不中
+
+- `TextInput` 根 `div` 若只有 `.flex()` 没有 `.w_full()`，父级横向 flex + `items_center`（或子项无 `flex_1`）时宽度塌缩为内容宽度（空内容仅几像素），点击输入框中部落在命中区外。
+- 修复：`TextInput` 根加 `.w_full()`；外层容器同时用 `.flex_1().min_w(px(0.0))` 包裹。
+
+### 8.4 无头环境测试脚本与持久化验证要点
+
+- `reg_runner.sh` 直接运行 `/home/rsus/rgmusic-target/debug/rgmusic`，不会自动 `cargo build`：只跑 `cargo check` 就复跑回归会测到旧二进制。
+- `--demo` 模式下 `core` 为 `None`，不涉及数据库写入；持久化断言必须用非 demo 模式 + `RGMUSIC_APPDATA=/tmp/独立目录`（SQLite 为 `<dir>/library.db`，表 `settings(key,value)` 与 `sources`）。
+- 无头容器没有 ALSA 声卡导致非 demo 启动报 `打开输出设备失败` 退出：写 `/tmp/asoundrc_null`（内容 `pcm.!default { type null }`）并传 `ALSA_CONFIG_PATH=/tmp/asoundrc_null` 即可启动真实核心与音频引擎（不需要 PulseAudio/声卡）。
+- Python 手工发滚轮 XTest 事件若不在 press/release 之间 `XSync` 会被合并丢弃；优先用封装好的 `app.wheel`。
+- XTest 模拟字符串时 `:` 需要 `Shift+semicolon` 键码，直接用 `XKeysymToKeycode(":")` 不按下 Shift 会输入成 `;`。

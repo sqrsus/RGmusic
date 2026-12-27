@@ -31,7 +31,7 @@
 > 核心 API 与当前 GPUI 界面的逐项接入状态见 [docs/P5-API-MAPPING.md](docs/P5-API-MAPPING.md)（由 `python3 scripts/gen_p5_api_mapping.py` 生成）。
 
 ### 更新安全
-内置跨平台代理探测；Windows 安装包支持应用内 SHA-256 + Ed25519 `.sig` 双重验签静默升级。默认更新源为 `sqrsus/RustMusic-gpui`，可通过环境变量 `RGMUSIC_UPDATE_REPO`（`owner/name`）覆盖。
+内置跨平台代理探测；Windows 安装包支持应用内 SHA-256 + Ed25519 `.sig` 双重验签静默升级。默认更新源为 `sqrsus/RGmusic`，可通过环境变量 `RGMUSIC_UPDATE_REPO`（`owner/name`）覆盖。
 
 </details>
 
@@ -71,7 +71,7 @@
 
 ## 📦 下载安装
 
-前往 [Releases](https://github.com/sqrsus/RustMusic-gpui/releases/latest) 下载 Windows x64 安装包（选择指南见 [DOWNLOAD.md](DOWNLOAD.md)）：
+前往 [Releases](https://github.com/sqrsus/RGmusic/releases/latest) 下载 Windows x64 安装包（选择指南见 [DOWNLOAD.md](DOWNLOAD.md)）：
 
 | 平台 | 架构 / 说明 | 安装包文件名 | 自动更新 |
 | --- | --- | --- | --- |

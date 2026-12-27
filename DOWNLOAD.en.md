@@ -2,7 +2,7 @@
 
 # RGmusic Download Guide
 
-Visit the [Releases page](https://github.com/sqrsus/RustMusic-gpui/releases/latest) and look under **Assets** at the bottom of the release.
+Visit the [Releases page](https://github.com/sqrsus/RGmusic/releases/latest) and look under **Assets** at the bottom of the release.
 
 ## Quick Reference
 

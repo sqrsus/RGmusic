@@ -2,7 +2,7 @@
 
 # RGmusic 下载文件选择指南
 
-前往 [Releases 页面](https://github.com/sqrsus/RustMusic-gpui/releases/latest)，在底部的 **Assets** 中下载对应平台的安装包。
+前往 [Releases 页面](https://github.com/sqrsus/RGmusic/releases/latest)，在底部的 **Assets** 中下载对应平台的安装包。
 
 ## 快速对照表
 

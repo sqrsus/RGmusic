@@ -41,7 +41,7 @@ A native desktop music player built entirely in **Rust + GPUI** — no WebView, 
 - **Downloads & Settings (current UI)**: Single-track downloads for NetEase/QQ/Kugou are listed in the Downloads page. Opening the download folder, cancelling downloads and batch playlist downloads are not available; Bilibili/Navidrome in-app download is unsupported. Settings cover themes/skins, quality, WASAPI exclusive mode, close behavior, auto-update, taskbar lyrics and cache clearing; cache directory/limit, system language and hotkey rebinding are not exposed in the UI yet.
 
 > See [docs/P5-API-MAPPING.md](docs/P5-API-MAPPING.md) for the generated per-API state of the core layer versus the current GPUI UI (`python3 scripts/gen_p5_api_mapping.py`).
-- **Verified Updates**: Default update repo is `sqrsus/RustMusic-gpui`, overridable via `RGMUSIC_UPDATE_REPO` (`owner/name`).
+- **Verified Updates**: Default update repo is `sqrsus/RGmusic`, overridable via `RGMUSIC_UPDATE_REPO` (`owner/name`).
 
 </details>
 
@@ -81,7 +81,7 @@ A native desktop music player built entirely in **Rust + GPUI** — no WebView, 
 
 ## 📦 Download & Install
 
-Head to [Releases](https://github.com/sqrsus/RustMusic-gpui/releases/latest) (see [DOWNLOAD.en.md](DOWNLOAD.en.md)):
+Head to [Releases](https://github.com/sqrsus/RGmusic/releases/latest) (see [DOWNLOAD.en.md](DOWNLOAD.en.md)):
 
 | Platform | Architecture / Notes | Installer Filename | Auto-Update |
 | --- | --- | --- | --- |

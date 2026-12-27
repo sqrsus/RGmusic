@@ -69,6 +69,15 @@ pub async fn navidrome_forget(
     server: String,
     username: String,
 ) -> Result<(), String> {
+    let (server, username) = {
+        let conn = core.db.lock();
+        let saved_server = db::get_setting(&conn, "navidrome_server").unwrap_or_default();
+        let saved_user = db::get_setting(&conn, "navidrome_username").unwrap_or_default();
+        (
+            if server.is_empty() { saved_server } else { server },
+            if username.is_empty() { saved_user } else { username },
+        )
+    };
     let norm = crate::navidrome::norm_base(&server);
     let user = username.clone();
     crate::api::blocking(move || crate::navidrome::delete_password(&norm, &user)).await?;

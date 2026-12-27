@@ -50,6 +50,8 @@ use crate::ui;
 use crate::ui::text_input::TextInput;
 use crate::window_state::{self, WindowGeometry};
 
+mod extra;
+
 use serde::{Deserialize, Serialize};
 
 use rgmusic_core::events::CoreEvent;
@@ -370,6 +372,36 @@ pub struct MainWindow {
     _quick_search_sub: gpui::Subscription,
     new_playlist_open: bool,
     playlist_input: Entity<TextInput>,
+    // P5/P7 feature state
+    playlist_menu: Option<i64>,
+    playlist_menu_pos: (f32, f32),
+    rename_playlist_id: Option<i64>,
+    rename_playlist_input: Entity<TextInput>,
+    lyric_match_open: bool,
+    lyric_candidates_for: Option<i64>,
+    lyric_candidates: Vec<rgmusic_core::api::lyrics::LyricCandidate>,
+    lyric_match_input: Entity<TextInput>,
+    online_suggestions: Vec<String>,
+    online_detail_title: Option<String>,
+    output_devices: Vec<String>,
+    hotkeys_status: Option<rgmusic_core::host::GlobalHotkeysStatus>,
+    hotkey_capture: Option<String>,
+    hotkey_capture_focus: FocusHandle,
+    hotkeys_suspended: bool,
+    online_search_type: String,
+    online_pid_input: Entity<TextInput>,
+    folders: Vec<(i64, String)>,
+    nd_albums: Vec<OnlineCard>,
+    bili_fav_folders: Vec<OnlineCard>,
+    save_dir: String,
+    cache_dir: String,
+    cache_limit_gb: u32,
+    dsp_replay_gain: bool,
+    dsp_pitch_preserve: bool,
+    library_tools_open: bool,
+    custom_sources: Vec<(i64, String, String)>,
+    source_url_input: Entity<TextInput>,
+    source_title_input: Entity<TextInput>,
     _task: gpui::Task<()>,
 }
 
@@ -775,6 +807,41 @@ impl MainWindow {
             _quick_search_sub: quick_search_sub,
             new_playlist_open: false,
             playlist_input,
+            playlist_menu: None,
+            playlist_menu_pos: (40.0, 40.0),
+            rename_playlist_id: None,
+            rename_playlist_input: cx.new(|cx| {
+                TextInput::new("歌单名称", "", cx, |_, _, _| {}, |_, _, _| {})
+            }),
+            lyric_match_open: false,
+            lyric_candidates_for: None,
+            lyric_candidates: Vec::new(),
+            lyric_match_input: cx.new(|cx| {
+                TextInput::new("搜索歌词关键词", "", cx, |_, _, _| {}, |_, _, _| {})
+            }),
+            online_suggestions: Vec::new(),
+            online_detail_title: None,
+            output_devices: Vec::new(),
+            hotkeys_status: None,
+            hotkey_capture: None,
+            hotkey_capture_focus: cx.focus_handle(),
+            hotkeys_suspended: false,
+            online_search_type: "song".into(),
+            online_pid_input: cx.new(|cx| {
+                TextInput::new("在线歌单 ID", "", cx, |_, _, _| {}, |_, _, _| {})
+            }),
+            folders: Vec::new(),
+            nd_albums: Vec::new(),
+            bili_fav_folders: Vec::new(),
+            save_dir: String::new(),
+            cache_dir: String::new(),
+            cache_limit_gb: 2,
+            dsp_replay_gain: false,
+            dsp_pitch_preserve: true,
+            library_tools_open: false,
+            custom_sources: Vec::new(),
+            source_url_input: cx.new(|cx| TextInput::new("音频直链或 B 站视频 URL", "", cx, |_, _, _| {}, |_, _, _| {})),
+            source_title_input: cx.new(|cx| TextInput::new("可选标题", "", cx, |_, _, _| {}, |_, _, _| {})),
             _task: cx.spawn(async move |this, cx| {
                 MainWindow::poll_platform(this, cx, tray_rx, hotkey_rx, media_rx).await;
             }),
@@ -789,6 +856,25 @@ impl MainWindow {
         if let Some(core) = &this.core {
             core.load_settings();
             rgmusic_core::library::migrate_cover_thumbs(core.app_data());
+            if let Some(deadline_ms) = core.sleep_deadline_get() {
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                if deadline_ms > now_ms {
+                    let remain = Duration::from_millis(deadline_ms - now_ms);
+                    this.sleep_deadline = Some(Instant::now() + remain);
+                } else {
+                    core.sleep_deadline_set(0);
+                }
+            }
+            core.apply_saved_hotkeys();
+            core.output_devices_list();
+            core.library_list_folders();
+            core.save_dir_get();
+            core.cache_dir_get();
+            core.sources_list();
+            core.auto_check_update();
         }
         this
     }
@@ -852,12 +938,18 @@ impl MainWindow {
                 self.toast = None;
             }
         }
+        let want_hotkey_suspend = self.hotkey_capture.is_some();
+        if want_hotkey_suspend != self.hotkeys_suspended {
+            self.hotkeys_suspended = want_hotkey_suspend;
+            rgmusic_platform::hotkeys::set_suspended(want_hotkey_suspend);
+        }
         if let Some(deadline) = self.sleep_deadline {
             if Instant::now() >= deadline {
                 dirty = true;
                 self.sleep_deadline = None;
                 self.playing = false;
                 if let Some(core) = &self.core {
+                    core.sleep_deadline_set(0);
                     core.pause();
                 }
                 self.show_toast("睡眠定时已停止播放".into());
@@ -1112,6 +1204,30 @@ impl MainWindow {
                         });
                         self.show_toast("自定义皮肤已应用".into());
                     }
+                    CoreSignal::ActionDone(message) => self.show_toast(message.into()),
+                    CoreSignal::LyricCandidates { track_id, candidates } => {
+                        self.lyric_candidates_for = Some(track_id);
+                        self.lyric_candidates = candidates;
+                        self.lyric_match_open = true;
+                    }
+                    CoreSignal::OnlineSuggestions { source, items } => {
+                        if self.online_source == source {
+                            self.online_suggestions = items;
+                        }
+                    }
+                    CoreSignal::OnlineDetail { title, tracks, cards } => {
+                        self.online_detail_title = Some(title.clone());
+                        self.online_cards_title = title;
+                        self.online_tracks = tracks;
+                        self.online_cards = cards;
+                        self.online_loading = false;
+                        self.online_error = None;
+                        self.online_section = OnlineSection::Search;
+                        self.nav = Nav::Online;
+                    }
+                    CoreSignal::OutputDevices(devices) => self.output_devices = devices,
+                    CoreSignal::HotkeysStatus(status) => self.hotkeys_status = Some(status),
+                    CoreSignal::ValueResult { kind, value } => self.handle_value_result(kind, &value),
                     CoreSignal::Error(e) => {
                         self.online_loading = false;
                         self.recognize_running = false;
@@ -1658,8 +1774,21 @@ impl MainWindow {
         };
         self.online_loading = true;
         self.online_error = None;
-        let page = core.online_search(self.online_source, self.online_query.clone(), 1);
-        self.online_req_latest = Some(page);
+        let keyword = self.online_query.clone();
+        if self.online_search_type != "song" {
+            core.online_typed_search(
+                self.online_source,
+                keyword.clone(),
+                self.online_search_type.clone(),
+                1,
+            );
+        } else {
+            let page = core.online_search(self.online_source, keyword.clone(), 1);
+            self.online_req_latest = Some(page);
+        }
+        if !keyword.trim().is_empty() {
+            core.online_suggest(self.online_source, keyword);
+        }
     }
 
     fn select_online_source(&mut self, source: OnlineSource) {
@@ -2417,16 +2546,16 @@ impl MainWindow {
     fn set_sleep(&mut self, minutes: u64) {
         self.sleep_menu_open = false;
         if let Some(core) = &self.core {
-            if minutes == 0 {
-                core.set_sleep_deadline(0);
+            let target_ms = if minutes == 0 {
+                0
             } else {
                 let now_ms = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
-                let target_ms = now_ms.saturating_add(minutes.saturating_mul(60_000));
-                core.set_sleep_deadline(target_ms);
-            }
+                now_ms.saturating_add(minutes.saturating_mul(60_000))
+            };
+            core.sleep_deadline_set(target_ms);
         }
         if minutes == 0 {
             self.sleep_deadline = None;
@@ -3229,6 +3358,11 @@ impl MainWindow {
         self.skin_picker_open = false;
         self.quick_search_open = false;
         self.new_playlist_open = false;
+        self.playlist_menu = None;
+        self.rename_playlist_id = None;
+        self.lyric_match_open = false;
+        self.library_tools_open = false;
+        self.hotkey_capture = None;
         self.dragging_progress = false;
         self.dragging_volume = false;
         self.clear_online_qr();
@@ -3869,6 +4003,15 @@ impl MainWindow {
                             this.context_menu = None;
                             cx.notify();
                         }))
+                        .on_mouse_down(MouseButton::Right, cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+                            this.open_playlist_menu(
+                                id,
+                                ev.position.x.as_f32(),
+                                ev.position.y.as_f32(),
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }))
                         .child(
                             div()
                                 .text_color(if active { t.accent } else { t.text_muted })
@@ -3898,6 +4041,24 @@ impl MainWindow {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.text_muted)
                                 .child("播放列表"),
+                        )
+                        .child(
+                            div()
+                                .id("nav-import-m3u")
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded(px(8.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .text_color(t.text_muted)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.import_playlist_m3u();
+                                }))
+                                .child("M3U"),
                         )
                         .child(
                             div()
@@ -4068,6 +4229,24 @@ impl MainWindow {
                 )
                 .child(
                     div()
+                        .id("nav-library-manage")
+                        .size(px(40.0))
+                        .rounded(px(12.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(if self.library_tools_open { t.shade_strong() } else { rgba(0x00000000) })
+                        .text_color(t.text_secondary)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.library_tools_open = true;
+                            cx.notify();
+                        }))
+                        .child(icon_svg("folder-open", 17.0, t.text_secondary)),
+                )
+                .child(
+                    div()
                         .id("nav-skin")
                         .size(px(40.0))
                         .rounded(px(12.0))
@@ -4168,26 +4347,54 @@ impl MainWindow {
                     ))
                     .child(
                         div()
-                            .id("lib-import")
-                            .h(px(32.0))
-                            .px(px(13.0))
-                            .rounded_full()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .bg(t.shade())
-                            .border_1()
-                            .border_color(t.border)
-                            .text_color(t.text_secondary)
-                            .text_size(px(12.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.import_modal = true;
-                                cx.notify();
-                            }))
-                            .child(icon_svg("folder-open", 13.0, t.text_secondary))
-                            .child("导入"),
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("lib-manage")
+                                    .h(px(32.0))
+                                    .px(px(13.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .bg(if self.library_tools_open { t.shade_strong() } else { t.shade() })
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_color(t.text_secondary)
+                                    .text_size(px(12.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.library_tools_open = true;
+                                        cx.notify();
+                                    }))
+                                    .child("曲库管理"),
+                            )
+                            .child(
+                                div()
+                                    .id("lib-import")
+                                    .h(px(32.0))
+                                    .px(px(13.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .bg(t.shade())
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_color(t.text_secondary)
+                                    .text_size(px(12.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.import_modal = true;
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg("folder-open", 13.0, t.text_secondary))
+                                    .child("导入"),
+                            ),
                     ),
             )
             .when(scan.is_some(), move |this| {
@@ -4723,7 +4930,8 @@ impl MainWindow {
                     .pt(px(8.0))
                     .pb(px(16.0))
                     .flex_shrink_0()
-                    .child(self.render_library_header(cx)),
+                    .child(self.render_library_header(cx))
+                    .child(self.render_playlist_tools(cx)),
             )
             .child(
                 div()
@@ -5079,7 +5287,14 @@ impl MainWindow {
                                             .child(self.lyrics.as_ref().and_then(|payload| payload.source.clone()).unwrap_or_default()),
                                     ),
                             )
-                            .child(lyric_body),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_2()
+                                    .child(self.render_lyric_tools(cx))
+                                    .child(lyric_body),
+                            ),
                     ),
             )
             .into_any_element()
@@ -5353,7 +5568,12 @@ impl MainWindow {
                             .items_center()
                             .gap_2()
                             .child(
-                                ui::button("online-qr", "扫码登录网易云", t, ui::ButtonKind::Secondary)
+                                ui::button(
+                                    "online-qr",
+                                    format!("扫码登录{}", self.online_source.label()),
+                                    t,
+                                    ui::ButtonKind::Secondary,
+                                )
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.create_online_qr();
                                         cx.notify();
@@ -5454,6 +5674,7 @@ impl MainWindow {
                             })),
                     ),
             )
+            .child(self.render_online_extra(cx))
             .child(
                 div()
                     .text_size(px(13.0))
@@ -5531,6 +5752,7 @@ impl MainWindow {
                             })),
                     ),
             )
+            .child(self.render_download_tools(cx))
             .when(!self.download_label.is_empty(), |this| {
                 this.child(
                     div()
@@ -5802,15 +6024,42 @@ impl MainWindow {
             .child(
                 ui::card(t)
                     .p(px(18.0))
-                    .gap_2()
-                    .child(div().text_size(px(14.0)).text_color(t.text).child("账号状态"))
+                    .gap_3()
+                    .child(div().text_size(px(14.0)).text_color(t.text).child("多平台扫码登录"))
                     .child(
                         div()
                             .text_size(px(12.0))
                             .text_color(t.text_muted)
-                            .child("网易云扫码登录入口位于在线曲库右上角；QQ / 酷狗 / B 站登录能力由核心凭据管理器提供，后续可在本页扩展。"),
+                            .child("选择平台后弹出二维码，扫码并在手机端确认后自动保存凭据；退出登录入口位于在线曲库账号菜单。"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_2()
+                            .child(ui::button("qr-login-netease", "网易云扫码", t, ui::ButtonKind::Secondary).on_click(cx.listener(|this, _, _, cx| {
+                                this.online_source = OnlineSource::Netease;
+                                this.create_online_qr();
+                                cx.notify();
+                            })))
+                            .child(ui::button("qr-login-qq", "QQ 音乐扫码", t, ui::ButtonKind::Secondary).on_click(cx.listener(|this, _, _, cx| {
+                                this.online_source = OnlineSource::Qq;
+                                this.create_online_qr();
+                                cx.notify();
+                            })))
+                            .child(ui::button("qr-login-kugou", "酷狗扫码", t, ui::ButtonKind::Secondary).on_click(cx.listener(|this, _, _, cx| {
+                                this.online_source = OnlineSource::Kugou;
+                                this.create_online_qr();
+                                cx.notify();
+                            })))
+                            .child(ui::button("qr-login-bili", "B 站扫码", t, ui::ButtonKind::Secondary).on_click(cx.listener(|this, _, _, cx| {
+                                this.online_source = OnlineSource::Bilibili;
+                                this.create_online_qr();
+                                cx.notify();
+                            }))),
                     ),
             )
+            .child(self.render_custom_sources_card(cx))
             .into_any_element()
     }
 
@@ -5842,7 +6091,7 @@ impl MainWindow {
                         cx.notify();
                     }))
                     .child(
-                        ui::modal_card(t, 340.0, "网易云扫码登录".into())
+                        ui::modal_card(t, 340.0, format!("{}扫码登录", self.online_source.label()).into())
                             .child(
                                 div()
                                     .flex()
@@ -6556,6 +6805,12 @@ impl MainWindow {
                                     })),
                             ),
                     ),
+            )
+            .child(
+                ui::card(t)
+                    .p(px(20.0))
+                    .gap_3()
+                    .child(self.render_settings_extra(cx)),
             )
             .into_any_element()
     }
@@ -7893,6 +8148,9 @@ impl MainWindow {
         if let Some(qr) = self.render_online_qr_modal(cx) {
             root = root.child(qr);
         }
+        for element in self.render_extra_modals(cx) {
+            root = root.child(element);
+        }
         if let Some((message, _)) = &self.toast {
             root = root.child(deferred(toast_overlay(t, message.clone())).priority(70));
         }
@@ -8936,6 +9194,11 @@ impl Render for MainWindow {
             .text_color(t.text)
             .key_context("RGmusic")
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                if this.hotkey_capture.is_some() {
+                    this.on_hotkey_record_key(ev, window, cx);
+                }
+            }))
             .on_action(cx.listener(Self::on_play_pause))
             .on_action(cx.listener(Self::on_next))
             .on_action(cx.listener(Self::on_prev))

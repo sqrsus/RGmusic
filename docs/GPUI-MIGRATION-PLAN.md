@@ -300,7 +300,7 @@ RGmusic-gpui/
   - 歌词来源与加载中/失败/空态均有提示。
 - 桌面歌词：
   - 新增 `desktop_lyrics.rs`：独立透明置顶窗口（无边框、工具窗口、不可抢焦点），显示当前行、翻译、下一行；位置/尺寸保存到 `%APPDATA%/RGmusic/lyrics_window.json`，首次默认底部居中。
-  - 窗口内提供 A-/A+/锁定/关闭控件；锁定后 Win32 `WS_EX_TRANSPARENT` 穿透；后台样式 watchdog 持续校正 exstyle，避免 winit 透明窗口重新加上穿透位。
+  - 窗口内提供 A-/A+/锁定/关闭控件；锁定后 Win32 `WS_EX_TRANSPARENT` 穿透；~~后台样式 watchdog 持续校正 exstyle~~（方案 B 已移除 40ms watchdog 线程，改为状态变更路径同步设置穿透，见 §19）。
   - `Ctrl+Alt+L`：隐藏/显示；若已锁定则先解锁；设置页提供“显示/隐藏桌面歌词”和“锁定穿透/取消锁定”。
   - “任务栏歌词”当前以托盘 tooltip 形式跟随当前歌词/曲名（Windows 任务栏文字叠层需额外注入，P4 采用可用的系统托盘提示实现）。
 - 其他：
@@ -441,9 +441,29 @@ RGmusic-gpui/
   - `installer/release-notes-*.md` 历史发布说明已清理，仅保留面向 v0.6.0 基线的 `release-notes-v0.6.0.md`。
 - 仓库基线重置：
   - 原有多阶段提交历史归档至本地 `archive/pre-rgmusic-20261226` 分支与 `.workbuddy/backup/pre-rgmusic-20261226.bundle`（不入库）；远端 `main` 以当前版本作为单次基线提交强制重建。
-  - 更新源与文档中的仓库地址仍为 `sqrsus/RustMusic-gpui`（本次未修改 GitHub 仓库名）；提交作者/提交者调整为仓库所有人 `sqrsus`。
+  - 更新源与文档中的仓库地址仍为 `sqrsus/RustMusic-gpui`（§18 当时未修改 GitHub 仓库名；后已于 §19 修正为 `sqrsus/RGmusic`）；提交作者/提交者调整为仓库所有人 `sqrsus`。
 - 验证（WSL Debian）：
   - `cargo test --workspace --locked`：122 passed / 0 failed / 33 ignored（`rgmusic-app` 12 项、`rgmusic-core` 110 项）；`cargo check --workspace` 通过。
   - `cargo build -p rgmusic-app --target x86_64-pc-windows-gnu --locked` 通过并生成 `target/x86_64-pc-windows-gnu/debug/rgmusic.exe`；`cargo check -p rgmusic-core --examples --locked` 通过；`installer/build.ps1` PowerShell 语法解析 0 错误。
   - `Cargo.lock` 三个 workspace 包均为 `rgmusic-*` / `0.6.0`；活跃代码与文档中旧项目名仅保留 GitHub 仓库地址 `sqrsus/RustMusic-gpui` 及历史说明。
   - 架构图与功能全景图（中英文）已重绘为 RGmusic v0.6.0，移除旧品牌与 Tauri/React 表述。
+
+---
+
+## 19. 高/中优先级遗留功能补齐（2026-12-27）
+
+在 P7 之后按优先级补齐此前列为高/中的功能缺口，并修正自动更新默认仓库：
+
+- 自动更新：`crates/rgmusic-core/src/updater.rs` 的 `GITHUB_REPO` 由 `sqrsus/RustMusic-gpui` 改为 `sqrsus/RGmusic`，同步更新 README / DOWNLOAD 链接（`RGMUSIC_UPDATE_REPO` 覆盖机制不变）。
+- 歌单管理：侧栏歌单右键菜单（重命名 / 导出 M3U / 上下移排序 / 删除）、歌单详情页工具栏（添加当前或选中曲目、移除选中曲目、保存队列、歌单下载目录）、M3U 导入导出。
+- 睡眠定时：`settings.sleep_deadline_ms` 持久化，启动时恢复未到期倒计时，到期或取消时清除。
+- 歌词手动匹配：候选搜索、选用、清除匹配、导出 LRC。
+- 下载与曲库：打开/选择下载目录、批量下载当前列表、在线喜欢与最近列表、文件夹添加/打开/移除、拖放导入、M3U 导入、缓存目录与上限设置、输出设备选择、DSP 与音效开关、内存回收、应用信息。
+- 全局快捷键：`rgmusic-platform::hotkeys` 引入独立热键线程与重绑通道（解决 `GlobalHotKeyManager` 在 Windows 非 `Send` 问题），`DesktopHost::global_hotkeys_get/set` 接通；设置页支持点击后按键录制（主根节点捕获阶段拦截按键、`Esc` 取消、纯修饰键忽略、普通键强制要求修饰键避免全局劫持、跨动作组合冲突拦截提示）与恢复默认；录制期间通过 `Suspend(bool)` 协议临时释放 OS 全局热键捕获（避免按已有全局组合键被系统热键吞掉并误触发动作），结束后自动恢复最新绑定。
+- 交互补强与回归修复：扩展弹窗统一以 `deferred` 直挂 `render_overlays` 并纳入 `Esc`（`CloseOverlay`）统一关闭；歌单右键菜单按鼠标位置弹出并做窗口边缘防越界钳制；曲库管理弹窗入口放在资料库页眉右上（不改变列表首行坐标）；侧栏折叠态也有曲库管理图标入口。
+- 其他修复：`TextInput` 根节点补 `.w_full()`，修复在 `items_center` 容器中宽度塌缩导致点击命中区域极小的问题；新增自定义 URL/B 站音源管理卡（`sources.rs` 4 项 API 接入）与多平台扫码登录入口；修复 `navidrome_forget` 空参数仅删除空键名凭据的问题。
+- 验证基线：`rgmusic-app` 单测 25 项、`rgmusic-core` 单测 113 项通过，Linux build 与 Windows GNU check 零警告；`P5-API-MAPPING.md` 重扫 `UI 已接入` 由 66~68 项提升至 168/197 项；新增 P5（UI 专项 9 项）与 P5DB（非 demo SQLite 持久化 7 项）实机回归。
+- 在线音源：QQ / 酷狗 / B 站扫码登录（扫码弹窗标题按平台动态显示）、搜索联想与分类搜索、私人 FM、用户歌单、随机歌单、歌单导入、在线喜欢列表与退出登录、歌手/专辑/歌单详情、B 站收藏夹与空间投稿、自定义 URL/B 站音源增删查播（`sources.rs`）、Navidrome 专辑/全部歌曲/忘记服务器（修复空参数只删空 keyring 项的问题）。
+- 自动更新补全：启动时按 `auto_update` 偏好执行 `auto_check_update`（走现有 `UpdateChecked` 更新弹窗链路；原 `update://available` EventBus 事件在 GPUI UI 侧无消费者，故不依赖该通道）。
+- 桌面歌词性能：按方案 A/B/C 关闭即销毁窗口、合并快照锁与去重、移除 40ms 样式线程与重复穿透同步；对应 §13 中“后台样式 watchdog 线程”描述已过时。
+- 仍保留未完成：低优先级项（自定义图片皮肤透明度、macOS / P8）与 Windows 真机验证项（Inno Setup 安装/卸载/升级、截图走查、纹理内存峰值、透明歌词窗控件手感）。

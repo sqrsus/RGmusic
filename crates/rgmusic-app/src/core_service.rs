@@ -20,6 +20,8 @@ use rgmusic_platform::media::MediaMsg;
 
 use crate::online::{OnlineCard, OnlineSource, OnlineTrack};
 
+mod jobs;
+
 const TASK_WORKERS: usize = 8;
 const LONG_TASK_WORKERS: usize = 4;
 
@@ -147,6 +149,26 @@ pub enum CoreSignal {
     },
     #[cfg_attr(not(windows), allow(dead_code))]
     SkinImagePrepared(String),
+    ActionDone(String),
+    LyricCandidates {
+        track_id: i64,
+        candidates: Vec<rgmusic_core::api::lyrics::LyricCandidate>,
+    },
+    OnlineSuggestions {
+        source: OnlineSource,
+        items: Vec<String>,
+    },
+    OnlineDetail {
+        title: String,
+        tracks: Vec<OnlineTrack>,
+        cards: Vec<OnlineCard>,
+    },
+    OutputDevices(Vec<String>),
+    HotkeysStatus(rgmusic_core::host::GlobalHotkeysStatus),
+    ValueResult {
+        kind: &'static str,
+        value: serde_json::Value,
+    },
     Error(String),
 }
 
@@ -978,16 +1000,27 @@ impl CoreService {
         let tx = self.signal_tx.clone();
         spawn_task(move || {
             let result: Result<(String, String), String> = pollster::block_on(async {
-                match source {
-                    OnlineSource::Netease => {
-                        let value = rgmusic_core::api::netease_qr_create().await?;
-                        Ok((
-                            value.get("key").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                            value.get("qr").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-                        ))
+                let value = match source {
+                    OnlineSource::Netease => rgmusic_core::api::netease_qr_create().await?,
+                    OnlineSource::Qq => rgmusic_core::api::qq_qr_create().await?,
+                    OnlineSource::Kugou => rgmusic_core::api::kugou_qr_create().await?,
+                    OnlineSource::Bilibili => rgmusic_core::api::bilibili_qr_create().await?,
+                    OnlineSource::Navidrome => {
+                        return Err("Navidrome 使用账号密码登录".to_string());
                     }
-                    _ => Err("当前仅支持网易云扫码登录".to_string()),
-                }
+                };
+                let key = value
+                    .get("key")
+                    .or_else(|| value.get("qrsig"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let qr = value
+                    .get("qr")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                Ok((key, qr))
             });
             match result {
                 Ok((key, image)) => {
@@ -1009,7 +1042,14 @@ impl CoreService {
                     OnlineSource::Netease => {
                         rgmusic_core::api::netease_qr_check(&core, key).await
                     }
-                    _ => Err("当前仅支持网易云扫码登录".to_string()),
+                    OnlineSource::Qq => rgmusic_core::api::qq_qr_check(&core, key).await,
+                    OnlineSource::Kugou => rgmusic_core::api::kugou_qr_check(&core, key).await,
+                    OnlineSource::Bilibili => {
+                        rgmusic_core::api::bilibili_qr_check(&core, key).await
+                    }
+                    OnlineSource::Navidrome => {
+                        Err("Navidrome 使用账号密码登录".to_string())
+                    }
                 }
             });
             match result {

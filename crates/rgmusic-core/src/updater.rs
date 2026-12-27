@@ -23,7 +23,7 @@ use crate::events::EventBus;
 
 /// GitHub 仓库（owner/name），自动更新默认从这里拉取最新 Release。
 /// 可用环境变量 RGMUSIC_UPDATE_REPO（"owner/name"）覆盖，用于测试/内部渠道发布
-const GITHUB_REPO: &str = "sqrsus/RustMusic-gpui";
+const GITHUB_REPO: &str = "sqrsus/RGmusic";
 
 fn update_repo() -> String {
     match std::env::var("RGMUSIC_UPDATE_REPO") {
