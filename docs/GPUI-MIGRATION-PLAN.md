@@ -479,25 +479,74 @@ RGmusic-gpui/
   - 前端移除 `OnlineSource::Bilibili`、在线页 B 站源切换与专属面板、B 站二维码登录按钮与轮询、B 站链接/收藏夹/UP 主空间导入卡、「B 站视频音源」文案及全部 `bilibili_*` 任务调用。
   - `api/sources.rs` 自定义音源收敛为纯 HTTP/HTTPS 音频直链管理（`kind = "url"`），不再解析 B 站链接；`bili_cookies_opt` / `bili_cookies_req` 等凭据辅助函数一并删除。历史章节（§1~§19）中关于 B 站的描述仅作迁移过程记录，不代表当前能力。
   - 保留通用 MP4 能力：`ftyp` 嗅探、`symdec`（symphonia MP4 直连解码）与非寻址流式 MP4 播放继续服务本地/在线 `.m4a` 等通用 MP4 文件。
-- 存量数据清理口径（首次启动幂等执行）：
-  - SQLite 迁移阶段（`db::migrate` 内 `purge_bilibili`，早于 `credentials::migrate_legacy`）在单事务中清理 `online_tracks` / `liked_online` / `playlist_tracks` 中 `kind = 'bilibili'` 的行、`sources` 中 `bili://` 及 `bilibili.com` / `b23.tv`（含子域名、剥离端口与 userinfo 精确匹配 host，不误伤 `notbilibili.com`）链接，以及 `settings` 表中残留的明文 `bili_sessdata` / `bili_buvid3` / `bili_nickname`。
-  - 被删除的数据先以 JSON 形式写入备份表 `bili_purge_backup(src_table, row_key, payload, backed_up_at, PRIMARY KEY(src_table, row_key))`（`INSERT OR IGNORE`），随后才执行 DELETE，便于事后找回；`settings.bili_purged_v1 = '1'` 保证清理只执行一次（失败不写标记、下次启动重试）。
-  - 系统凭据管理器（keyring）中的 `bili_sessdata` / `bili_buvid3` 在 `CoreService::init` 后台线程清理（`bili_keyring_purged` 标记，仅在删除成功时写入，DBus/凭据服务暂不可用则下次启动重试），不阻塞主线程。
-  - 磁盘缓存：引擎启动线程与后台线程无条件清除默认 `app_data/downloads` 及自定义 `cache_dir/downloads` 下所有 `bili-*` 缓存文件，以及临时目录中的 `rgmusic_bili_qr.log`；普通边下边播缓存白名单去掉 `bili-`。**用户音乐下载目录（`下载音乐` / `save_dir`）与已下载入库的本地文件一律不动。**
-  - `credentials.rs` 自动迁移 keyring 白名单 `KEYS` 同步去掉两个 B 站键，避免把 settings 残留值迁入系统凭据库。
+- 兼容清理逻辑的调整（重要）：`e7f2b1d` 当轮曾附带首次启动幂等的 B 站残留数据清理与备份实现。随后按明确的产品决策——**不考虑旧库迁移、不需要向前兼容性**——上述兼容代码已在 §21 版本中**全部移除**（包括 `purge_bilibili`、`bili_purge_backup` 备份表、`bili_purged_v1` 标记、`credentials::purge_bilibili_keyring`、启动缓存 `bili-*` 特判分支）。当前代码不再建备份表、不写清理标记，也不做旧库 B 站数据清洗。
 
 ### 20.2 音乐文件码率显示 0kbps 根因与修复
 
 - 根因：`lofty 0.22` 的 `FileProperties::audio_bitrate()` / `overall_bitrate()` 返回单位是 **kbps**，而本项目数据库 `tracks.bitrate` 与 `TrackMeta.bitrate` 约定单位为 **bps**，界面四处 `quality_label` / `track_info` 统一按 `bitrate / 1000` 显示 `kbps`。此前把 kbps 数值原样入库（320 kbps 存成 `320`），显示时再除 1000 变成 `0` → **`0kbps`**。44.1 kHz / 16 bit 以上无损文件因优先命中采样率/位深分支而未暴露该问题。
 - 修复：
   - 扫描入库（`library/metadata.rs`）统一将 lofty 返回值 `× 1000` 转成 bps；当 lofty 未给出码率且文件大小/时长有效时，按时长与体积估算 `size * 8 / duration` 兜底。
-  - 存量修正（`db::migrate` 内 `migrate_bitrate_units`）：把 `0 < bitrate < 10000` 的历史 kbps 值乘 1000 转为 bps（修正后均 ≥32000，天然幂等）；对 `bitrate = 0 AND size > 0 AND duration > 1.0` 的行按 `CAST(size * 8.0 / duration AS INTEGER)` 回填估算 bps。
+  - 存量迁移已移除：`e7f2b1d` 曾短暂提供 `db::migrate` 内的 `migrate_bitrate_units` 存量回填，后在取消向前兼容决策时连同其单测一并删除。当前仅由扫描器新写入 bps 码率 + 下方显示防线保障。
   - 显示防线：`rgmusic-core/src/api/playback.rs`（2 处）、`rgmusic-app/src/core_service.rs`、`rgmusic-app/src/demo.rs` 中 `meta.bitrate > 0` 收紧为 `meta.bitrate >= 1000`，任何异常小值都不会再拼出 `"0kbps"`（不足 1 kbps 时回退显示编码格式名）。
 
-### 20.3 验证基线
+### 20.3 阶段验证基线（历史节点 `e7f2b1d` 记录）
 
-- 单元测试：`rgmusic-core` **112 passed / 0 failed / 26 ignored**，`rgmusic-app` **25 passed / 0 failed**（合计 **137 passed**），新增 `purge_bilibili` 只执行一次+备份完整性/域名精确匹配测试、`migrate_bitrate_units` 幂等测试、合成 WAV/MP3 与 AAC 夹具码率 bps 断言测试。
-- 构建：Linux `cargo build -p rgmusic-app` 与 Windows `x86_64-pc-windows-gnu` check 均通过且 **0 warning**。
-- Xvfb 实机回归：P1~P5（demo 15+15+12+14+9=65 项）与 P5DB（非 demo SQLite 持久化 7 项）合计 **72/72 通过**。
-- B 站旧库清理专项 E2E（预置 B 站歌单/收藏/最近播放、`bili://` 与网页链接、普通链接对照、`notbilibili.com` 对照、settings 明文 B 站凭据、`bili-*` 与 `net-*` 缓存文件、下载目录内本地文件）：**9/9 断言全部通过**，备份表行数正确、普通链接与对照域名保留、下载目录文件未动，Sources 页截图确认无 B 站入口。
-- API 映射：`scripts/gen_p5_api_mapping.py` 重扫后 `P5-API-MAPPING.md` 合计 **182 个公开 API：UI 已接入 154 个，核心已映射 28 个**（原 197 个减少的 15 个即移除的 `bilibili.rs` API）。
+- 该节点当时单测与 72/72 Xvfb 回归通过；其中包含的 `purge_bilibili` / `migrate_bitrate_units` 迁移专项测试与旧库清理 E2E 已在后续取消旧库迁移时移除，不再属于当前测试基线（当前基线见 §21.4）。
+
+---
+
+## 21. 移除旧库兼容迁移与 WebDAV 播放支持（2026-12-27）
+
+### 21.1 移除全部旧库迁移 / 向前兼容 shim
+
+按「不考虑旧库迁移，不需要考虑向前兼容性」的要求，彻底移除上一轮保留的旧库迁移与清理代码：
+
+- `db/mod.rs`：删除 `db::migrate` 中的 `purge_bilibili` 与 `migrate_bitrate_units` 调用，以及 `purge_bilibili`、`migrate_bitrate_units`、`is_bilibili_source_url` 函数本体和两个对应迁移单测；不再创建 `bili_purge_backup` 备份表、不再写入 `bili_purged_v1` 标记、不回填历史码率。既有的 schema 初始建表与 `add_column_if_missing` 表结构维护保留；扫描器新写入 bps 码率（`metadata.rs`）与 `meta.bitrate >= 1000` 的显示防线保留。
+- `credentials.rs`：删除 `purge_bilibili_keyring`（`KEYS` 迁移白名单保持 4 个当前凭据键，通用 `get/set/clear` 支持 WebDAV 自定义键 `webdav_pass_<id>`）。
+- `core_service.rs`：删除 `CoreService::init` 中后台线程清理 B 站 keyring 的逻辑（连同 `bili_keyring_purged` 标记写入）。
+- `engine/mod.rs`：删除启动缓存清理里的 `bili-*` 文件特判分支；启动缓存白名单 `recognized` 更新为 `["net-", "qq-", "kug-", "nd-", "url-", "wdav-"]`（不再含 `bili-`）。
+
+### 21.2 WebDAV 协议栈与核心架构（`rgmusic-core`）
+
+- 新增依赖：`url = "2"`、`roxmltree = "0.21"`（复用 Cargo.lock 既有版本，`--locked` 可构建），新模块 `webdav.rs` 与 `api/webdav.rs`。
+- 6 个公开 API：`webdav_list_servers`、`webdav_save_server`（保存前先真实 `PROPFIND` 根目录验证连通性与凭据，返回 `password_persisted` 标识）、`webdav_delete_server`、`webdav_list_dir`、`webdav_play`、`webdav_lyric`。
+- 多服务器与凭据存储：
+  - 非敏感列表（`id / name / url / username`）序列化为 JSON 存 `settings.webdav_servers`，不存密码。
+  - 密码写系统凭据管理器 keyring（键名 `webdav_pass_<server_id>`），同时写进程内 `SESSION_PASSWORDS` 会话内存缓存；当 keyring / Secret Service / DBus 不可用时 `save_password` 返回 `false`（UI 提示密码仅本次会话有效），后续播放/歌词/封面/下载在当前会话内仍可取到密码正常鉴权；`get_password` 先查 keyring 再回退会话内存。
+  - 流式鉴权通过 `StreamAuth { username, password }`（自定义 `Debug` 隐藏密码）沿 `play_url_with_auth` 传入下载线程。
+- HTTP、代理与重定向安全：
+  - 基于 `ureq` 的专用 `redirects(0)` agent + `net::call_webdav`：局域网地址纯直连；公网地址直连优先，传输失败回退系统代理并记忆（与全局策略一致）。
+  - 手动重定向最多 6 跳（`MAX_REDIRECTS`），301/302/303/307/308 全部**保持原 HTTP 方法与请求 body**（保证 WebDAV 服务器的尾斜杠 301 不会把 PROPFIND 变成 GET）。
+  - 同源（`scheme` + 小写 `host` + `port_or_known_default`）保留 `Authorization`；一旦发生**跨源**跳转立即置 `auth_allowed = false` 清空 `Authorization`，后续跳不再恢复凭据。
+- 认证：Basic 头自动携带；Digest 支持 `MD5`、`MD5-sess`、`SHA-256`、`SHA-256-sess`，支持 `qop=auth` 与无 qop（拒绝仅 `auth-int`），手写质询参数解析正确处理引号内逗号与转义；401 收到 Digest 质询时按当前方法与 URI 重算一次并重试（单次请求最多重试一次）。
+- URL 与 origin-absolute 路径模型：
+  - 单重百分号编码：使用 `Url::path_segments_mut()`（先 `pop_if_empty()` 防双斜杠）逐段 push 路径段，保留 base 已有合法 `%XX` 而不二次编码，中文/空格/`%` 文件名均只编码一次。
+  - 曲目 `id`、目录 `path`、`WebDavListing.path` 统一为**服务器源站绝对解码路径**（如 `/dav/子目录/歌.mp3`）；`url_for_abs_path` 从 `server.url` 的 origin 重建请求 URL，天然兼容 PROPFIND `<href>` 的真实服务器路径；`listing.display` 为面向界面的相对根展示路径（`/`、`/华语`），`media_mid` 透传 `server_id` 供前端路由回所属服务器。
+  - 真实根路径解析（`root_path_cache`）：当配置的 base URL 路径发生 301/302 改路径跳转（例如 `/davlink/` → `/dav/`）时，根目录请求的 self `<href>` 决定真实根 `canon_root` 并缓存；子目录越界检查、`parent`、`display` 均以真实根为基准，首次直接进入子目录也会先解析真实根。根外路径仍一律拒绝访问。
+- 列表、歌词与封面：
+  - `PROPFIND Depth: 1` + `roxmltree` 解析（多 `propstat` 时优先取状态 200 的 `<prop>`，目录判定看 `resourcetype/collection`）；30 秒内存列表缓存，`force_refresh` 强制刷新并更新缓存；429 解析 `Retry-After` 给出限流提示，401/403/404 返回明确中文错误。
+  - 支持音频格式扩展名与解码器能力对齐（mp3/flac/wav/ogg/oga/m4a/aac/mp4/m4b）；非音频文件不进入曲目列表；目录优先排序，支持 `"艺术家 - 标题.ext"` 命名解析与回退命名。
+  - 边车歌词 `lyrics_for` / `lrc_text_for`：同名 `.lrc` 经鉴权 GET 拉取，支持 UTF-8（去 BOM）与 GB18030 解码回退，复用 `lyrics::parse` 产出 `LyricsPayload`。
+  - 目录封面 `cover.jpg` / `cover.png` 等（按优先级）：前端曲目携带 `webdav-cover://<server_id>/<encoded abs path>` 逻辑 URI，`fetch_cover_to_local` 下载后解码校验、白边裁切、缩放并写入 `<cache_root>/cover-cache/webdav-<hash>.(jpg|png)` 与 `_s.jpg` 缩略图；`api::cover::fetch_cover` 亦支持该 URI。播放与下载标签嵌入复用本地缓存封面。
+
+### 21.3 引擎、下载与 GPUI 前端接线
+
+- 引擎流式播放：`Engine::play_url_with_auth` 将 `Option<StreamAuth>` 传入 `download_inner`，WebDAV 分支调用 `webdav::get_stream`（10 分钟超时、手动重定向、鉴权重试）边下边播；缓存键为 `wdav-<SHA256(url)前16hex>`（扩展名取 URL 真实后缀），不受长中文路径文件名截断碰撞影响。`api/playback.rs` / `api/playlists.rs` 白名单纳入 `"webdav"`，`record_online_play` 写入播放记录。
+- 下载入库：`api/download/mod.rs` 支持 `"webdav"` 取链（`url_for_abs_path`）、`http_get_for` 鉴权流式下载与完整性/音频帧校验，自动附带同名 `.lrc` 歌词标签与封面图片标签写入（`write_tags` 支持读取本地已缓存封面字节），完成后 `parse_track` + `upsert_track` 入库（bps 码率）、`mark_online_downloaded` 置 `downloaded=1` 并纳入目录扫描。
+- 前端（`rgmusic-app`）：
+  - `OnlineSource::Webdav`（key `webdav`，short `DAV`）：在线音源 chips 数组**追加在末尾**（前三个 chip 坐标不变）；WebDAV 无关键字全局搜索（引导目录浏览），不支持扫码登录。
+  - 目录视图 `main_window/webdav_ui.rs`：服务器切换 chips、根目录/上级目录/刷新导航与当前位置标签、子目录行与复用的在线曲目行（喜欢 / 下载 / 播放），放入 `online_tracks` 后自动继承目录内自然播完切下一首。乱序 `WebdavDir` 响应按 `req_id` 丢弃。
+  - 管理卡位置：`render_webdav_card` 追加在「在线音源」页 `render_sources` 最底部（自定义 URL 音源卡之后），不影响上方既有卡片坐标；提供四字段表单、「连接并保存」「刷新服务器列表」「打开 WebDAV 曲库」以及每个服务器行的「浏览」「删除」。
+  - 实机 E2E 发现并修复的两个真实缺陷：
+    1. **首入 Online 页榜单自举污染**：原 200ms tick 在 `Nav::Online && !online_bootstrapped` 时无条件调用 `load_online_charts()`，首次从管理卡「浏览」直接进入 WebDAV 目录视图时会触发 `online_toplists(Webdav)` 报错并把 `online_error` 写成「该音源暂不支持榜单」。现改为 WebDAV / Navidrome 不做榜单自举，`load_online_charts` 对 WebDAV 直接返回，`browse_webdav_dir` 同时清空 `online_req_latest` 并设回搜索分区，丢弃任何旧榜单响应。
+    2. **base URL 重定向改路径导致子目录被判越界**：配置 `/davlink/` 301 到 `/dav/` 后，目录项真实绝对路径为 `/dav/子目录`，原 `list_dir` 仅按配置 URL 前缀 `/davlink` 校验 containment 而拒绝进入子目录。已通过上述 `root_path_cache` 真实根解析修复（见 §21.2）。
+  - 在线曲目封面回填：引擎快照轮询中当 `info.cover` 为已落盘本地图片且匹配当前曲目（`qid` 一致）时回填到 `online_current.cover`，使底栏缩略图、正在播放页大图与 SMTC（`file:///`）同步显示 WebDAV 封面。
+
+### 21.4 验证基线（本节最新）
+
+- 单元测试：`rgmusic-core` **115 passed / 0 failed / 26 ignored**，`rgmusic-app` **25 passed / 0 failed**（合计 **140 passed**），**0 warning**。其中 `webdav` 模块 5 项基于真实本地 TCP `MiniServer` 的单测覆盖：单重编码断言、RFC 2617 Digest 标准向量与引号内逗号解析、Basic PROPFIND/30s 缓存计数与强制刷新/同源 301 保持 PROPFIND 方法与 body/429 与 401 文案/UTF-8 与边车 LRC/封面缓存、跨端口 302 跨源不携带 `Authorization`、Digest-only 服务端独立重算验证通过、base URL 301 改路径后的真实根解析与子目录导航及根外拒绝。
+- 构建：Linux `cargo build -p rgmusic-app` 与 Windows `x86_64-pc-windows-gnu` check（`--locked` / 离线）均通过。
+- Xvfb 实机回归：
+  - 既有 P1~P5（demo 15+15+12+14+9=65 项）与 P5DB（非 demo SQLite 持久化 7 项）合计 **72/72 通过**（`P5` 以 `--demo` 运行；P5DB 自定义音源卡因下方新增 WebDAV 卡滚动总长变化，测试脚本改为按输入框像素动态定位后 7/7 通过）。
+  - WebDAV 端到端专项 **32/32 断言全过**（两个本地真实 HTTP WebDAV 服务：Basic + `/davlink/` 301 重定向根与 Digest-only 根；覆盖不建旧备份表/标记断言、UI 填表添加与密码不入库、301 保持 PROPFIND、根/子目录/上级/根目录导航与含 `%` 空格路径单重编码、流式播放完整拉取 `wdav-*` 缓存并实际解码起播、边车 `.lrc` 拉取并在正在播放页显示 5 行歌词、目录封面落本地缓存并显示封面大图与底栏缩略图、点击「↓」下载落「下载音乐」且入库 `tracks` 标题正确/码率 1,411,000 bps/`downloaded=1`、Digest 401→207 保存与播放、第二服务器添加与 UI 删除）。
+- API 映射：`scripts/gen_p5_api_mapping.py` 重扫生成 `docs/P5-API-MAPPING.md`：**188 个公开 API：UI 已接入 160 个，核心已映射 28 个**（新增 6 个 `webdav_*` API 全部经 `CoreService` 接入界面）。

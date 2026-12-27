@@ -117,6 +117,9 @@ impl Engine {
             // Navidrome：qid 为歌曲 id（流地址里的 salt/token 每次都变，
             // 不能按 URL 哈希，否则永远不命中缓存）
             ("navidrome", _, Some(qid), _) => format!("nd-{}-{q}", sanitize_seg(qid)),
+            // WebDAV：URL 无轮换签名，按完整 URL 的 SHA-256 摘要作稳定缓存键，
+            // 不受路径中文或长度截断影响
+            ("webdav", _, _, _) => format!("wdav-{}", crate::webdav::stream_cache_id(url)),
             // 自定义在线音源没有稳定 ID，仍按 URL 哈希
             _ => {
                 use std::hash::{Hash, Hasher};
@@ -202,6 +205,17 @@ impl Engine {
         request_id: u64,
         url: String,
         info: TrackInfo,
+    ) -> Result<(), String> {
+        self.play_url_with_auth(request_id, url, info, None)
+    }
+
+    /// 播放在线 URL 并携带可选传输鉴权上下文（用于 WebDAV 等需要 Basic/Digest 认证的源）。
+    pub fn play_url_with_auth(
+        self: &Arc<Self>,
+        request_id: u64,
+        url: String,
+        info: TrackInfo,
+        auth: Option<crate::webdav::StreamAuth>,
     ) -> Result<(), String> {
         self.check_request(request_id)?;
         let url = url.trim().to_string();
@@ -347,7 +361,7 @@ impl Engine {
         }
 
         std::thread::spawn(move || {
-            let result = download_inner(&events, &suspended, &engine, &key, &url, &cache, &info, Some(&shared));
+            let result = download_inner(&events, &suspended, &engine, &key, &url, &cache, &info, Some(&shared), auth.as_ref());
             if result.is_err() {
                 // 取流或创建缓存文件提前失败也必须唤醒预缓冲线程。
                 shared.finish(false, 0);
@@ -592,13 +606,16 @@ fn download_inner(
     dest: &Path,
     info: &TrackInfo,
     stream: Option<&Arc<crate::streaming::StreamingDownload>>,
+    webdav_auth: Option<&crate::webdav::StreamAuth>,
 ) -> Result<(), String> {
     let part = stream
         .map(|s| s.part.clone())
         .unwrap_or_else(|| dest.with_extension("part"));
     // 复用共享直连连接池（国内音源一律直连）；Navidrome 自建服可能部署在海外，
     // 按「直连优先 → 传输失败自动切系统代理」处理。
-    let resp = if key.starts_with("nd-") {
+    let resp = if let Some(wa) = webdav_auth {
+        crate::webdav::get_stream(url, Some(wa))
+    } else if key.starts_with("nd-") {
         crate::net::call_direct_then_proxy(url, Duration::from_secs(30), |agent| {
             agent.get(url).timeout(Duration::from_secs(600)).call()
         })

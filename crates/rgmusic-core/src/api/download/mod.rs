@@ -194,6 +194,18 @@ fn download_online_task(core: &std::sync::Arc<AppCore>, req: OnlineSaveReq) -> R
             let (u, ext, label) = url_res?;
             (u, ext, Some(label.to_string()))
         }
+        "webdav" => {
+            let (server, _) = webdav_creds_lookup(core, &req.media_mid)?;
+            let ext_low = req.id.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_else(|| "mp3".into());
+            let mapped_ext = match ext_low.as_str() {
+                "m4b" | "mp4" | "alac" => "m4a".to_string(),
+                "oga" => "ogg".to_string(),
+                "mp3" | "flac" | "m4a" | "wav" | "ogg" | "aac" => ext_low,
+                _ => "auto".to_string(),
+            };
+            let url = crate::webdav::url_for_abs_path(&server.url, &req.id, false)?;
+            (url, mapped_ext, None)
+        }
         "navidrome" => {
             let conn = core.db.lock();
             let server = db::get_setting(&conn, "navidrome_server").unwrap_or_default();
@@ -325,7 +337,7 @@ fn download_to_dest(
     let mut file = std::fs::File::create(part).map_err(|e| {
         format!("创建缓存文件失败: {e}")
     })?;
-    let (total, reader) = http_get_for(&req.kind, url)?;
+    let (total, reader) = http_get_for(core, req, url)?;
     let mut reader = reader.take(MAX_DOWNLOAD);
     let mut buf = [0u8; 64 * 1024];
     let mut received: u64 = 0;
@@ -464,9 +476,19 @@ fn download_to_dest(
             }
             crate::lyrics::lines_to_lrc(&p.lines)
         }),
+        "webdav" => webdav_creds_lookup(core, &req.media_mid).ok().and_then(|(srv, pw)| crate::webdav::lrc_text_for(&srv, &pw, &req.id)),
         _ => None,
     };
-    let resolved_cover = if req.cover_url.starts_with("nd-cover://") {
+    let resolved_cover = if req.cover_url.starts_with(crate::webdav::COVER_URI_PREFIX) {
+        webdav_creds_lookup(core, &req.media_mid)
+            .ok()
+            .and_then(|(srv, pw)| {
+                crate::webdav::parse_cover_uri(&req.cover_url).and_then(|(_, cover_rel)| {
+                    crate::webdav::fetch_cover_to_local(&core.cache_root(), &srv, &pw, &cover_rel).ok()
+                })
+            })
+            .unwrap_or_default()
+    } else if req.cover_url.starts_with("nd-cover://") {
         crate::cover::resolve_cover_url_if_nd(core, &req.cover_url).unwrap_or_default()
     } else {
         req.cover_url.clone()
@@ -627,7 +649,36 @@ pub async fn save_dir_set(core: &std::sync::Arc<AppCore>, dir: String) -> Result
     Ok(())
 }
 
-fn http_get_for(kind: &str, url: &str) -> Result<(u64, impl std::io::Read), String> {
+fn webdav_creds_lookup(core: &AppCore, server_id: &str) -> Result<(crate::webdav::WebDavServer, String), String> {
+    let raw = {
+        let conn = core.db.lock();
+        db::get_setting(&conn, crate::webdav::settings_key())
+    };
+    let servers = crate::webdav::load_servers(raw);
+    let server = servers
+        .iter()
+        .find(|s| s.id == server_id)
+        .or_else(|| servers.first())
+        .cloned()
+        .ok_or_else(|| "未找到 WebDAV 服务器配置".to_string())?;
+    let pw = crate::webdav::get_password(&server.id);
+    Ok((server, pw))
+}
+
+fn http_get_for(core: &std::sync::Arc<AppCore>, req: &OnlineSaveReq, url: &str) -> Result<(u64, impl std::io::Read), String> {
+    let kind = req.kind.as_str();
+    if kind == "webdav" {
+        let (server, password) = webdav_creds_lookup(core, &req.media_mid)?;
+        let resp = crate::webdav::get_stream(url, Some(&crate::webdav::StreamAuth {
+            username: server.username.clone(),
+            password,
+        }))?;
+        let total: u64 = resp
+            .header("content-length")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        return Ok((total, resp.into_reader()));
+    }
     // 连接与读取分段超时：整体超时会在大文件下载中途掐断连接；
     // 国内音源一律直连，Navidrome 直连优先并在失败时自动回退系统代理。
     let resp = if kind == "navidrome" {

@@ -181,6 +181,12 @@
 | updater.rs | `download_update` | UI 已接入 |
 | updater.rs | `cancel_update_download` | UI 已接入 |
 | updater.rs | `install_update` | UI 已接入 |
+| webdav.rs | `webdav_list_servers` | UI 已接入 |
+| webdav.rs | `webdav_save_server` | UI 已接入 |
+| webdav.rs | `webdav_delete_server` | UI 已接入 |
+| webdav.rs | `webdav_list_dir` | UI 已接入 |
+| webdav.rs | `webdav_play` | UI 已接入 |
+| webdav.rs | `webdav_lyric` | UI 已接入 |
 | window.rs | `enter_mini_mode` | 核心已映射 |
 | window.rs | `exit_mini_mode` | 核心已映射 |
 | window.rs | `set_fullscreen` | 核心已映射 |
@@ -190,4 +196,4 @@
 | window.rs | `get_app_info` | UI 已接入 |
 | window.rs | `open_url` | UI 已接入 |
 
-合计 182 个公开 API：UI 已接入 154 个，核心已映射 28 个。
+合计 188 个公开 API：UI 已接入 160 个，核心已映射 28 个。

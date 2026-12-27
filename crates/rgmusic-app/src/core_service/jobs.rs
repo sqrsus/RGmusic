@@ -734,7 +734,7 @@ impl CoreService {
             OnlineSource::Netease => pollster::block_on(rgmusic_core::api::netease_status(&core)),
             OnlineSource::Qq => pollster::block_on(rgmusic_core::api::qq_status(&core)),
             OnlineSource::Kugou => pollster::block_on(rgmusic_core::api::kugou_status(&core)),
-            OnlineSource::Navidrome => Ok(serde_json::json!({ "connected": true })),
+            OnlineSource::Navidrome | OnlineSource::Webdav => Ok(serde_json::json!({ "connected": true })),
         });
     }
 
@@ -743,7 +743,7 @@ impl CoreService {
             OnlineSource::Netease => pollster::block_on(rgmusic_core::api::netease_logout(&core)),
             OnlineSource::Qq => pollster::block_on(rgmusic_core::api::qq_logout(&core)),
             OnlineSource::Kugou => pollster::block_on(rgmusic_core::api::kugou_logout(&core)),
-            OnlineSource::Navidrome => Ok(()),
+            OnlineSource::Navidrome | OnlineSource::Webdav => Ok(()),
         }
         .map(|_| "已退出登录".to_string()));
     }

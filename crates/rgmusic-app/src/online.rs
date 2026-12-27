@@ -8,6 +8,7 @@ pub enum OnlineSource {
     Qq,
     Kugou,
     Navidrome,
+    Webdav,
 }
 
 impl OnlineSource {
@@ -17,6 +18,7 @@ impl OnlineSource {
             Self::Qq => "qq",
             Self::Kugou => "kugou",
             Self::Navidrome => "navidrome",
+            Self::Webdav => "webdav",
         }
     }
 
@@ -26,6 +28,7 @@ impl OnlineSource {
             Self::Qq => "QQ 音乐",
             Self::Kugou => "酷狗",
             Self::Navidrome => "Navidrome",
+            Self::Webdav => "WebDAV",
         }
     }
 
@@ -35,6 +38,7 @@ impl OnlineSource {
             Self::Qq => "QQ",
             Self::Kugou => "酷狗",
             Self::Navidrome => "ND",
+            Self::Webdav => "DAV",
         }
     }
 
@@ -43,6 +47,7 @@ impl OnlineSource {
             "qq" => Self::Qq,
             "kugou" => Self::Kugou,
             "navidrome" => Self::Navidrome,
+            "webdav" => Self::Webdav,
             _ => Self::Netease,
         }
     }

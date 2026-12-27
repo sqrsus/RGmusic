@@ -202,7 +202,7 @@ pub async fn import_playlist_m3u(
             // 在线条目还原注释
             if let Some(rest) = line.strip_prefix("# rgmusic:") {
                 if let Some((kind, rid)) = rest.split_once(':') {
-                    if ["netease", "qq", "kugou", "navidrome"].contains(&kind) {
+                    if ["netease", "qq", "kugou", "navidrome", "webdav"].contains(&kind) {
                         online_refs.push((pos, kind.to_string(), rid.to_string()));
                     }
                 }

@@ -128,10 +128,3 @@ pub fn migrate_legacy(conn: &rusqlite::Connection) {
     }
 }
 
-/// 清理 B 站已下架功能的系统凭据管理器残留（keyring 删除为幂等操作）。
-/// 返回两个键是否都清理成功；凭据管理器暂不可用时返回 false，供调用方稍后重试。
-pub fn purge_bilibili_keyring() -> bool {
-    let s1 = set("bili_sessdata", "").is_ok();
-    let s2 = set("bili_buvid3", "").is_ok();
-    s1 && s2
-}

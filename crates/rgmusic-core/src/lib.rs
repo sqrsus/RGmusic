@@ -37,6 +37,7 @@ pub mod symdec;
 pub mod ui_helpers;
 pub mod update_state;
 pub mod updater;
+pub mod webdav;
 
 #[cfg(windows)]
 pub mod wasapi_out;

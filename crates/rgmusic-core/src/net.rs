@@ -266,6 +266,104 @@ pub fn call_direct_then_proxy<T>(
     Err(direct_err)
 }
 
+// ---------- WebDAV 专用路由（关闭自动重定向，由上层手动处理 3xx 与凭据剥离） ----------
+
+static WD_DIRECT_AGENT: RwLock<Option<ureq::Agent>> = RwLock::new(None);
+static WD_PROXY_AGENT: RwLock<Option<(String, ureq::Agent)>> = RwLock::new(None);
+
+fn wd_direct_agent(read_timeout: Duration) -> ureq::Agent {
+    if let Some(a) = WD_DIRECT_AGENT.read().as_ref() {
+        return a.clone();
+    }
+    let agent = ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(10))
+        .timeout_read(read_timeout)
+        .try_proxy_from_env(false)
+        .build();
+    *WD_DIRECT_AGENT.write() = Some(agent.clone());
+    agent
+}
+
+fn wd_proxy_agent_for(proxy_url: &str, read_timeout: Duration) -> Option<ureq::Agent> {
+    if let Some((ref cached_url, ref agent)) = *WD_PROXY_AGENT.read() {
+        if cached_url == proxy_url {
+            return Some(agent.clone());
+        }
+    }
+    let proxy = ureq::Proxy::new(proxy_url).ok()?;
+    let agent = ureq::AgentBuilder::new()
+        .proxy(proxy)
+        .redirects(0)
+        .timeout_connect(Duration::from_secs(5))
+        .timeout_read(read_timeout)
+        .try_proxy_from_env(false)
+        .build();
+    *WD_PROXY_AGENT.write() = Some((proxy_url.to_string(), agent.clone()));
+    Some(agent)
+}
+
+/// WebDAV 传输路由：局域网/本机仅直连；公网直连优先，传输失败回退系统代理并记忆路由。
+/// 所有返回的 Agent 均配置 `redirects(0)`，确保 PROPFIND 不被 301/302 改写成 GET、
+/// 且 `Authorization` 不会未经调用方同源判断就跨源发送。
+pub fn call_webdav<T>(
+    url: &str,
+    read_timeout: Duration,
+    f: impl Fn(&ureq::Agent) -> Result<T, ureq::Error>,
+) -> Result<T, ureq::Error> {
+    let host = extract_host(url);
+    if host.is_empty() || is_local_host(&host) {
+        let r = f(&wd_direct_agent(read_timeout));
+        if r.as_ref().is_err_and(is_transport_err) {
+            *WD_DIRECT_AGENT.write() = None;
+        }
+        return r;
+    }
+
+    let proxy_url = detect_system_proxy_url();
+    if host_prefers_proxy(&host) {
+        if let Some(ref pu) = proxy_url {
+            if let Some(agent) = wd_proxy_agent_for(pu, read_timeout) {
+                match f(&agent) {
+                    Ok(r) => return Ok(r),
+                    Err(e @ ureq::Error::Status(..)) => return Err(e),
+                    Err(_) => {
+                        *WD_PROXY_AGENT.write() = None;
+                        set_host_prefers_proxy(&host, false);
+                    }
+                }
+            }
+        } else {
+            set_host_prefers_proxy(&host, false);
+        }
+    }
+
+    let direct_res = f(&wd_direct_agent(read_timeout));
+    let direct_err = match direct_res {
+        Ok(r) => return Ok(r),
+        Err(e @ ureq::Error::Status(..)) => return Err(e),
+        Err(e) => {
+            *WD_DIRECT_AGENT.write() = None;
+            e
+        }
+    };
+    if let Some(ref pu) = proxy_url {
+        if let Some(agent) = wd_proxy_agent_for(pu, read_timeout) {
+            match f(&agent) {
+                Ok(r) => {
+                    set_host_prefers_proxy(&host, true);
+                    return Ok(r);
+                }
+                Err(e @ ureq::Error::Status(..)) => return Err(e),
+                Err(_) => {
+                    *WD_PROXY_AGENT.write() = None;
+                }
+            }
+        }
+    }
+    Err(direct_err)
+}
+
 fn host_prefers_proxy(host: &str) -> bool {
     PROXY_PREFERRED_HOSTS
         .read()

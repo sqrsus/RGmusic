@@ -125,7 +125,7 @@ pub async fn engine_preload_next(
                     } else {
                         None
                     };
-                    let qid = if matches!(kind, "qq" | "navidrome") {
+                    let qid = if matches!(kind, "qq" | "navidrome" | "webdav") {
                         Some(oid.to_string())
                     } else {
                         None

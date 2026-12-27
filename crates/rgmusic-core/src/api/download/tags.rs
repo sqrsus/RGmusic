@@ -36,12 +36,17 @@ pub(super) fn write_tags(
                 tag.insert_text(lofty::tag::ItemKey::Lyrics, lrc.to_string());
             }
             if !cover_url.is_empty() {
-                if let Ok(data) = crate::cover::fetch_remote_cover_bytes(
-                    raw_cover,
-                    cover_url,
-                    8 * 1024 * 1024,
-                    "Mozilla/5.0",
-                ) {
+                let fetched: Result<Vec<u8>, String> = if std::path::Path::new(cover_url).is_file() {
+                    std::fs::read(cover_url).map_err(|e| e.to_string())
+                } else {
+                    crate::cover::fetch_remote_cover_bytes(
+                        raw_cover,
+                        cover_url,
+                        8 * 1024 * 1024,
+                        "Mozilla/5.0",
+                    )
+                };
+                if let Ok(data) = fetched {
                     if let Ok(img) = image::load_from_memory(&data) {
                         let format = image::guess_format(&data).map_err(|e| e.to_string())?;
                         // MP4/M4A 等容器仅支持 JPEG/PNG/GIF/BMP，WebP 等格式先转为 JPEG 防止 lofty 保存整条中止

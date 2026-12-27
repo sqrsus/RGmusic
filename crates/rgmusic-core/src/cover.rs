@@ -265,7 +265,7 @@ fn maybe_evict_cover_cache(dir: &Path) {
     }
 }
 
-fn write_thumbnail(img: &image::DynamicImage, dest: &Path) {
+pub(crate) fn write_thumbnail(img: &image::DynamicImage, dest: &Path) {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let seq = NEXT.fetch_add(1, Ordering::Relaxed);
     let tmp = dest.with_extension(format!("{}.{seq}.tmp", std::process::id()));

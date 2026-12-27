@@ -292,12 +292,7 @@ impl Engine {
                     let p = e.path();
                     let name = e.file_name().to_string_lossy().into_owned();
                     let is_part = p.extension().and_then(|x| x.to_str()) == Some("part");
-                    // B 站音源已下架：bili- 开头的旧边下边播缓存无论新旧一律清除
-                    if name.starts_with("bili-") {
-                        let _ = std::fs::remove_file(&p);
-                        continue;
-                    }
-                    let recognized = ["net-", "qq-", "kug-", "nd-", "url-"]
+                    let recognized = ["net-", "qq-", "kug-", "nd-", "url-", "wdav-"]
                         .iter()
                         .any(|p| name.starts_with(p));
                     if (!recognized || is_part)

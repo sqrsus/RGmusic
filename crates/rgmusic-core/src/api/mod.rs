@@ -21,6 +21,7 @@ pub mod settings;
 pub mod skin;
 pub mod sources;
 pub mod updater;
+pub mod webdav;
 pub mod window;
 
 pub use cover::*;
@@ -38,6 +39,7 @@ pub use recognize::*;
 pub use settings::*;
 pub use skin::*;
 pub use sources::*;
+pub use webdav::*;
 pub use updater::*;
 pub use window::*;
 

@@ -18,6 +18,8 @@ rayon = "1"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "bmp"] }
 ureq = { version = "~2.12", features = ["json", "socks-proxy"] }
 percent-encoding = "2"
+url = "2"
+roxmltree = "0.21"
 symphonia = { version = "0.5", default-features = false, features = ["aac", "alac", "isomp4"] }
 parking_lot = "0.12"
 base64 = "0.22"

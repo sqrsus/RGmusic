@@ -51,6 +51,7 @@ use crate::ui::text_input::TextInput;
 use crate::window_state::{self, WindowGeometry};
 
 mod extra;
+mod webdav_ui;
 
 use serde::{Deserialize, Serialize};
 
@@ -326,6 +327,18 @@ pub struct MainWindow {
     nav_user: Entity<TextInput>,
     nav_pass: Entity<TextInput>,
     nav_query: Entity<TextInput>,
+    wdav_name: Entity<TextInput>,
+    wdav_url: Entity<TextInput>,
+    wdav_user: Entity<TextInput>,
+    wdav_pass: Entity<TextInput>,
+    wdav_servers: Vec<rgmusic_core::webdav::WebDavServer>,
+    wdav_selected_server: Option<String>,
+    wdav_path: String,
+    wdav_parent: Option<String>,
+    wdav_display_path: String,
+    wdav_dirs: Vec<rgmusic_core::webdav::WebDavDirItem>,
+    wdav_loading: bool,
+    wdav_req_id: Option<u64>,
     source_status: String,
     downloads_loaded: bool,
     online_liked: HashSet<String>,
@@ -495,6 +508,10 @@ impl MainWindow {
         let nav_user = cx.new(|cx| TextInput::new("用户名", "", cx, |_, _, _| {}, |_, _, _| {}));
         let nav_pass = cx.new(|cx| TextInput::new("密码", "", cx, |_, _, _| {}, |_, _, _| {}));
         let nav_query = cx.new(|cx| TextInput::new("搜索 Navidrome 曲库", "", cx, |_, _, _| {}, |_, _, _| {}));
+        let wdav_name = cx.new(|cx| TextInput::new("名称（可选，如：我的 NAS）", "", cx, |_, _, _| {}, |_, _, _| {}));
+        let wdav_url = cx.new(|cx| TextInput::new("WebDAV 地址（http/https，如 https://nas:5006/dav/）", "", cx, |_, _, _| {}, |_, _, _| {}));
+        let wdav_user = cx.new(|cx| TextInput::new("用户名", "", cx, |_, _, _| {}, |_, _, _| {}));
+        let wdav_pass = cx.new(|cx| TextInput::new("密码", "", cx, |_, _, _| {}, |_, _, _| {}));
         let quick_search = cx.new(|cx| {
             let weak = weak_self.clone();
             TextInput::new(
@@ -767,6 +784,18 @@ impl MainWindow {
             nav_user,
             nav_pass,
             nav_query,
+            wdav_name,
+            wdav_url,
+            wdav_user,
+            wdav_pass,
+            wdav_servers: Vec::new(),
+            wdav_selected_server: None,
+            wdav_path: String::new(),
+            wdav_parent: None,
+            wdav_display_path: "/".into(),
+            wdav_dirs: Vec::new(),
+            wdav_loading: false,
+            wdav_req_id: None,
             source_status: String::new(),
             downloads_loaded: false,
             online_liked: HashSet::new(),
@@ -869,6 +898,7 @@ impl MainWindow {
             core.save_dir_get();
             core.cache_dir_get();
             core.sources_list();
+            core.webdav_load_servers();
             core.auto_check_update();
         }
         this
@@ -1175,6 +1205,29 @@ impl MainWindow {
                     CoreSignal::SettingsLoaded(settings) => {
                         self.settings = Some(settings);
                     }
+                    CoreSignal::WebdavServers(servers) => {
+                        if self.wdav_selected_server.as_ref().map(|sel| !servers.iter().any(|s| &s.id == sel)).unwrap_or(true) {
+                            self.wdav_selected_server = servers.first().map(|s| s.id.clone());
+                        }
+                        self.wdav_servers = servers;
+                    }
+                    CoreSignal::WebdavDir { listing, tracks, req_id, error } => {
+                        if self.wdav_req_id != Some(req_id) {
+                            continue;
+                        }
+                        self.wdav_loading = false;
+                        if let Some(l) = listing {
+                            self.wdav_path = l.path.clone();
+                            self.wdav_parent = l.parent.clone();
+                            self.wdav_display_path = l.display.clone();
+                            self.wdav_dirs = l.dirs.clone();
+                            self.online_total = tracks.len() as i64;
+                            self.online_tracks = tracks;
+                            self.online_error = None;
+                        } else {
+                            self.online_error = Some(error.unwrap_or_else(|| "WebDAV 目录读取失败".into()));
+                        }
+                    }
                     CoreSignal::SourceStatus(status) => {
                         self.source_status = status.clone();
                         self.show_toast(status.into());
@@ -1262,6 +1315,20 @@ impl MainWindow {
                     dirty = true;
                     self.progress_ms = snapshot.pos;
                 }
+                // WebDAV 等在线封面的逻辑 URI（webdav-cover://）在起播解析后落为本地缓存路径，
+                // 由引擎快照回填给 online_current，驱动底栏/正在播放封面与系统媒体控件同步显示。
+                if let Some(online) = self.online_current.as_mut() {
+                    if !snapshot.state.info.cover.is_empty()
+                        && std::path::Path::new(&snapshot.state.info.cover).is_file()
+                        && online.cover != snapshot.state.info.cover
+                        && (snapshot.state.info.qid.as_deref() == Some(online.id.as_str())
+                            || snapshot.state.info.qid.is_none())
+                    {
+                        online.cover = snapshot.state.info.cover.clone();
+                        dirty = true;
+                        self.push_media_update();
+                    }
+                }
                 if snapshot.state.playing && snapshot.pos > 1000 && self.fail_streak > 0 {
                     self.fail_streak = 0;
                 }
@@ -1298,7 +1365,9 @@ impl MainWindow {
         if self.nav == Nav::Online && !self.online_bootstrapped {
             self.online_bootstrapped = true;
             dirty = true;
-            self.load_online_charts();
+            if !matches!(self.online_source, OnlineSource::Webdav | OnlineSource::Navidrome) {
+                self.load_online_charts();
+            }
         }
         if self.nav == Nav::Downloads && !self.downloads_loaded {
             self.downloads_loaded = true;
@@ -1793,6 +1862,11 @@ impl MainWindow {
         self.online_tracks.clear();
         self.online_cards.clear();
         self.online_error = None;
+        if source == OnlineSource::Webdav {
+            self.wdav_selected_server = None;
+            self.open_webdav_browser();
+            return;
+        }
         match self.online_section {
             OnlineSection::Charts => {
                 if let Some(core) = &self.core {
@@ -1811,6 +1885,9 @@ impl MainWindow {
     }
 
     fn load_online_charts(&mut self) {
+        if self.online_source == OnlineSource::Webdav {
+            return;
+        }
         self.online_section = OnlineSection::Charts;
         self.reset_online_list_state();
         self.online_error = None;
@@ -2732,7 +2809,7 @@ impl MainWindow {
             .unwrap_or("standard");
         let options: &[&str] = match source {
             OnlineSource::Qq => &["standard", "high", "lossless", "hires"],
-            OnlineSource::Navidrome => &["standard"],
+            OnlineSource::Navidrome | OnlineSource::Webdav => &["standard"],
             _ => &["standard", "high", "lossless"],
         };
         let index = options.iter().position(|item| *item == current).unwrap_or(0);
@@ -3157,6 +3234,11 @@ impl MainWindow {
                 cover: None,
             });
         } else if let Some(track) = &self.online_current {
+            let cover = if !track.cover.is_empty() && std::path::Path::new(&track.cover).is_file() {
+                Some(format!("file:///{}", track.cover.replace('\\', "/").trim_start_matches('/')))
+            } else {
+                None
+            };
             let _ = self.media_tx.send_blocking(MediaMsg::Update {
                 title: track.title.clone(),
                 artist: track.artist.clone(),
@@ -3164,7 +3246,7 @@ impl MainWindow {
                 duration_ms: track.duration_ms,
                 playing: self.playing,
                 pos_ms: self.progress_ms,
-                cover: None,
+                cover,
             });
         }
     }
@@ -4968,12 +5050,19 @@ impl MainWindow {
                 .child("没有正在播放的曲目")
                 .into_any_element();
         }
-        let cover = online.as_ref().is_none().then(|| {
-            local.and_then(|track| {
-                (!track.cover.is_empty() && std::path::Path::new(&track.cover).is_file())
-                    .then(|| PathBuf::from(&track.cover))
-            })
-        }).flatten();
+        let cover = online.as_ref().and_then(|o| {
+            (!o.cover.is_empty() && std::path::Path::new(&o.cover).is_file())
+                .then(|| PathBuf::from(&o.cover))
+        }).or_else(|| {
+            if online.is_none() {
+                local.and_then(|track| {
+                    (!track.cover.is_empty() && std::path::Path::new(&track.cover).is_file())
+                        .then(|| PathBuf::from(&track.cover))
+                })
+            } else {
+                None
+            }
+        });
         let title = online
             .as_ref()
             .map(|track| track.title.clone())
@@ -5420,11 +5509,15 @@ impl MainWindow {
     }
 
     fn render_online(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.online_source == OnlineSource::Webdav {
+            return self.render_webdav_online(cx);
+        }
         let t = self.theme;
         let sources = [
             OnlineSource::Netease,
             OnlineSource::Qq,
             OnlineSource::Kugou,
+            OnlineSource::Webdav,
         ];
         let mut results: Vec<AnyElement> = Vec::new();
         for (index, track) in self.online_tracks.iter().enumerate() {
@@ -6026,6 +6119,7 @@ impl MainWindow {
                     ),
             )
             .child(self.render_custom_sources_card(cx))
+            .child(self.render_webdav_card(cx))
             .into_any_element()
     }
 
@@ -6834,8 +6928,12 @@ impl MainWindow {
         let t = self.theme;
         let track = self.current_track();
         let online = self.online_current.clone();
-        let cover_path = if online.is_some() {
-            None
+        let cover_path = if let Some(o) = &online {
+            if !o.cover.is_empty() && std::path::Path::new(&o.cover).is_file() {
+                Some(PathBuf::from(&o.cover))
+            } else {
+                None
+            }
         } else {
             track.and_then(|tr| {
                 (!tr.cover.is_empty() && std::path::Path::new(&tr.cover).is_file())
