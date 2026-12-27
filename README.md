@@ -1,6 +1,7 @@
 # RGmusic 🎵
 
 一款用 **Rust + GPUI** 打造的原生桌面音乐播放器：无 WebView、无 Node 工具链，播放引擎、业务核心与界面全部由 Rust 实现，当前发布 **Windows x64** 版本。
+核心与界面参考了RustMusic  https://github.com/LingyunStudio/RustMusic 。
 
 ![Release](https://img.shields.io/badge/release-v0.6.0-f0a24a) ![Rust](https://img.shields.io/badge/Rust-1.87%2B-DEA584?logo=rust&logoColor=white) ![GPUI](https://img.shields.io/badge/GPUI-0.3-9CA2F3) ![Platform](https://img.shields.io/badge/platform-Windows-0078D6) ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 
