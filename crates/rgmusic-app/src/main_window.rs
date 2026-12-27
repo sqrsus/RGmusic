@@ -12,7 +12,7 @@ use async_channel::{Receiver, Sender};
 use gpui::prelude::*;
 use gpui::{
     anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient, px, relative, rgba, svg, uniform_list, Anchor, AnyElement, App, Bounds,
-    Context, Entity, FocusHandle, Focusable, Image, ImageFormat, ImageSource, ObjectFit, IntoElement, MouseButton, SharedString, point, size,
+    Context, Entity, FocusHandle, Focusable, Image, ImageFormat, ImageSource, ObjectFit, IntoElement, MouseButton, PathPromptOptions, SharedString, point, size,
     Stateful, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
     FontWeight, WindowControlArea, WindowHandle, WindowKind, WindowOptions,
 };
@@ -232,9 +232,6 @@ pub struct MainWindow {
     core: Option<Arc<CoreService>>,
     tray_text: String,
     core_signals: Option<Receiver<CoreSignal>>,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    folder_tx: Sender<PathBuf>,
-    folder_rx: Receiver<PathBuf>,
     scan: Option<ScanState>,
     current: Option<usize>,
     queue: Vec<i64>,
@@ -242,6 +239,11 @@ pub struct MainWindow {
     fail_streak: u32,
     last_engine_seq: u64,
     pending_resume: Option<(i64, u64)>,
+    local_play_req: u64,
+    local_play_inflight: Option<u64>,
+    library_reload_dirty: bool,
+    library_initial_loaded: bool,
+    initial_session_track: Option<i64>,
     playing: bool,
     progress_ms: u64,
     volume: f32,
@@ -279,6 +281,7 @@ pub struct MainWindow {
     progress_bounds: Rc<Cell<Bounds<gpui::Pixels>>>,
     volume_bounds: Rc<Cell<Bounds<gpui::Pixels>>>,
     dragging_progress: bool,
+    pending_seek_commit: bool,
     dragging_volume: bool,
     spectrum: Vec<f32>,
     sleep_deadline: Option<Instant>,
@@ -558,31 +561,22 @@ impl MainWindow {
         } = handles;
         let geometry = window_state::load();
         let hwnd = window_hwnd(window);
+        // Real libraries load asynchronously so window construction never blocks
+        // on full-table queries or per-playlist entry queries on the UI thread.
         let data = match &core {
-            Some(service) => {
-                let tracks = service.list_tracks();
-                let playlists = service
-                    .list_playlists()
-                    .into_iter()
-                    .map(|(id, name, count, track_ids)| crate::demo::UiPlaylist {
-                        id,
-                        name: name.into(),
-                        count,
-                        track_ids,
-                    })
-                    .collect();
-                from_tracks(tracks, playlists)
-            }
+            Some(_) => from_tracks(Vec::new(), Vec::new()),
             None => demo_data(),
         };
         let session = core
             .as_ref()
             .map(|service| play_session::load(service.app_data()))
             .unwrap_or_default();
-        let current = session
-            .track_id
-            .and_then(|id| data.tracks.iter().position(|t| t.id == id))
-            .or_else(|| (!data.tracks.is_empty()).then_some(0));
+        let initial_session_track = session.track_id;
+        let current = if core.is_some() {
+            None
+        } else {
+            (!data.tracks.is_empty()).then_some(0)
+        };
         let volume = if core.is_some() {
             if session.volume.is_finite() {
                 session.volume.clamp(0.0, 1.0)
@@ -603,17 +597,21 @@ impl MainWindow {
         };
         if let Some(service) = &core {
             service.set_volume_live(volume);
-            let _ = service.set_speed(speed);
+            service.set_speed(speed);
         }
-        let progress_ms = current
-            .and_then(|i| data.tracks.get(i))
-            .filter(|t| session.track_id == Some(t.id))
-            .map(|_| session.pos_ms)
-            .unwrap_or(0);
-        let pending_resume = current
-            .and_then(|i| data.tracks.get(i))
-            .filter(|t| session.track_id == Some(t.id) && session.pos_ms > 0)
-            .map(|t| (t.id, session.pos_ms));
+        let progress_ms = if core.is_some() && session.track_id.is_some() {
+            session.pos_ms
+        } else {
+            0
+        };
+        let pending_resume = if core.is_some() {
+            session
+                .track_id
+                .filter(|_| session.pos_ms > 0)
+                .map(|id| (id, session.pos_ms))
+        } else {
+            None
+        };
         let scan = core
             .as_ref()
             .and_then(|service| service.scan_state())
@@ -623,7 +621,6 @@ impl MainWindow {
                 total,
                 active,
             });
-        let (folder_tx, folder_rx) = async_channel::unbounded();
         let core_signals = core.as_ref().map(|service| service.signals());
         let queue: Vec<i64> = data
             .tracks
@@ -661,6 +658,7 @@ impl MainWindow {
         } else {
             Vec::new()
         };
+        let library_initial_loaded = core.is_none();
         let mut this = Self {
             theme,
             nav: Nav::Library,
@@ -669,8 +667,6 @@ impl MainWindow {
             core,
             tray_text: String::new(),
             core_signals,
-            folder_tx,
-            folder_rx,
             scan,
             current,
             queue,
@@ -678,6 +674,11 @@ impl MainWindow {
             fail_streak: 0,
             last_engine_seq: 0,
             pending_resume,
+            local_play_req: 0,
+            local_play_inflight: None,
+            library_reload_dirty: false,
+            library_initial_loaded,
+            initial_session_track,
             playing: false,
             progress_ms,
             volume,
@@ -716,6 +717,8 @@ impl MainWindow {
                     })
                     .unwrap_or(false);
                 let maximized = window.is_maximized() || full_size;
+                let maximized_changed = this.geometry.maximized != maximized;
+                let _ = maximized_changed;
                 this.geometry.maximized = maximized;
                 if !maximized {
                     this.geometry.x = bounds.origin.x.as_f32();
@@ -723,9 +726,14 @@ impl MainWindow {
                     this.geometry.width = bounds.size.width.as_f32();
                     this.geometry.height = bounds.size.height.as_f32();
                 }
-                window_state::save(this.geometry);
+                let geometry = this.geometry;
+                crate::async_persist::submit(
+                    "window_geometry",
+                    Duration::from_millis(300),
+                    move || window_state::save(geometry),
+                );
                 #[cfg(windows)]
-                if this.hwnd != 0 {
+                if this.hwnd != 0 && maximized_changed {
                     rgmusic_platform::win::apply_rounded_corners(this.hwnd, !maximized);
                 }
             }),
@@ -736,6 +744,7 @@ impl MainWindow {
             progress_bounds: Rc::new(Cell::new(Bounds::default())),
             volume_bounds: Rc::new(Cell::new(Bounds::default())),
             dragging_progress: false,
+            pending_seek_commit: false,
             dragging_volume: false,
             spectrum: Vec::new(),
             sleep_deadline: None,
@@ -879,19 +888,8 @@ impl MainWindow {
         }
         if let Some(core) = &this.core {
             core.load_settings();
-            rgmusic_core::library::migrate_cover_thumbs(core.app_data());
-            if let Some(deadline_ms) = core.sleep_deadline_get() {
-                let now_ms = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_millis() as u64)
-                    .unwrap_or(0);
-                if deadline_ms > now_ms {
-                    let remain = Duration::from_millis(deadline_ms - now_ms);
-                    this.sleep_deadline = Some(Instant::now() + remain);
-                } else {
-                    core.sleep_deadline_set(0);
-                }
-            }
+            core.sleep_deadline_get_async();
+            core.reload_library_async();
             core.apply_saved_hotkeys();
             core.output_devices_list();
             core.library_list_folders();
@@ -980,23 +978,6 @@ impl MainWindow {
                 self.show_toast("睡眠定时已停止播放".into());
             }
         }
-        while let Ok(path) = self.folder_rx.try_recv() {
-            dirty = true;
-            if let Some(core) = &self.core {
-                match core.add_folder(&path.to_string_lossy()) {
-                    Ok(true) => {
-                        self.scan = Some(ScanState {
-                            done: 0,
-                            total: 0,
-                            active: true,
-                        });
-                        self.show_toast("已加入文件夹，正在扫描…".into());
-                    }
-                    Ok(false) => self.show_toast("该文件夹已在曲库中".into()),
-                    Err(e) => self.show_toast(format!("导入失败：{e}").into()),
-                }
-            }
-        }
         let events = self
             .core
             .as_ref()
@@ -1038,7 +1019,93 @@ impl MainWindow {
                             self.lyrics_error = Some(message);
                         }
                     }
-                    CoreSignal::LibraryReloaded => self.reload_library(),
+                    CoreSignal::LibraryReloaded => {
+                        self.library_reload_dirty = true;
+                    }
+                    CoreSignal::LibraryLoaded { tracks, playlists } => {
+                        let playlists = playlists
+                            .into_iter()
+                            .map(|(id, name, count, track_ids)| crate::demo::UiPlaylist {
+                                id,
+                                name: name.into(),
+                                count,
+                                track_ids,
+                            })
+                            .collect();
+                        let initial = !self.library_initial_loaded;
+                        self.library_initial_loaded = true;
+                        self.apply_library_data(tracks, playlists, initial);
+                    }
+                    CoreSignal::SleepDeadline(Some(deadline_ms)) => {
+                        let now_ms = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        if deadline_ms > now_ms {
+                            dirty = true;
+                            self.sleep_deadline =
+                                Some(Instant::now() + Duration::from_millis(deadline_ms - now_ms));
+                        } else if let Some(core) = &self.core {
+                            core.sleep_deadline_set(0);
+                        }
+                    }
+                    CoreSignal::SleepDeadline(None) => {}
+                    CoreSignal::FolderAdded(result) => match result {
+                        Ok(true) => {
+                            self.scan = Some(ScanState {
+                                done: 0,
+                                total: 0,
+                                active: true,
+                            });
+                            self.show_toast("已加入文件夹，正在扫描…".into());
+                        }
+                        Ok(false) => self.show_toast("该文件夹已在曲库中".into()),
+                        Err(e) => self.show_toast(format!("导入失败：{e}").into()),
+                    },
+                    CoreSignal::PlaylistCreated { name, result } => match result {
+                        Ok(id) => {
+                            if !self.data.playlists.iter().any(|p| p.id == id) {
+                                self.data.playlists.push(crate::demo::UiPlaylist {
+                                    id,
+                                    name: name.clone().into(),
+                                    count: 0,
+                                    track_ids: Vec::new(),
+                                });
+                            }
+                            self.data_rev += 1;
+                            self.nav = Nav::Playlist(id);
+                            self.show_toast(format!("已创建歌单「{name}」").into());
+                        }
+                        Err(err) => {
+                            self.new_playlist_open = true;
+                            self.show_toast(format!("创建歌单失败：{err}").into());
+                        }
+                    },
+                    CoreSignal::LocalPlayResult { req, resume_pos, error } => {
+                        // Drop stale responses from rapid clicks or superseded online plays.
+                        if req != self.local_play_req {
+                            continue;
+                        }
+                        self.local_play_inflight = None;
+                        if let Some(err) = error {
+                            if err != rgmusic_core::engine::SUPERSEDED {
+                                self.playing = false;
+                                self.show_toast(format!("播放失败：{err}").into());
+                            }
+                        } else {
+                            if let Some(core) = &self.core {
+                                core.set_volume_live(0.0);
+                            }
+                            self.playing = true;
+                            self.fade_target = self.volume;
+                            self.fade_remaining = 5;
+                            if let Some(pos) = resume_pos {
+                                self.progress_ms = pos;
+                            }
+                            self.save_session();
+                            self.push_media_update();
+                        }
+                    }
                     CoreSignal::UpdateChecked(info) => {
                         self.update_checking = false;
                         if let Some(info) = info {
@@ -1155,11 +1222,11 @@ impl MainWindow {
                             self.online_liked.remove(&key);
                         }
                     }
-                    CoreSignal::OnlineQr { key, image } => {
+                    CoreSignal::OnlineQr { key, image_path } => {
                         self.clear_online_qr();
                         self.online_qr = Some(QrState {
                             key,
-                            image_path: decode_qr_image(&image),
+                            image_path,
                             status: "waiting".into(),
                         });
                     }
@@ -1284,34 +1351,46 @@ impl MainWindow {
                 }
             }
         }
+        if std::mem::take(&mut self.library_reload_dirty) {
+            if let Some(core) = &self.core {
+                core.reload_library_async();
+            }
+        }
         let mut real_playing = false;
         if let Some(core) = &self.core {
             if let Some(snapshot) = core.snapshot() {
                 real_playing = snapshot.state.playing;
-                if self.online_current.is_none() {
-                    if let Some(id) = snapshot.state.info.id {
-                        if let Some(idx) = self.data.tracks.iter().position(|t| t.id == id) {
-                            // 引擎内预载直接续播时（seq 变化），同步 UI 队列位置与歌词
-                            let track_changed = self.last_engine_seq != 0
-                                && self.last_engine_seq != snapshot.state.seq;
-                            self.current = Some(idx);
-                            if let Some(qpos) = self.queue.iter().position(|qid| *qid == id) {
-                                self.queue_pos = qpos;
-                            }
-                            if track_changed {
-                                self.lyrics_for = None;
-                                self.request_lyrics(id);
-                                self.save_session();
+                // While an async local play or a progress-bar drag is in progress,
+                // do not let intermediate engine snapshots overwrite UI state.
+                let local_starting = self.local_play_inflight.is_some();
+                if !local_starting {
+                    if self.online_current.is_none() {
+                        if let Some(id) = snapshot.state.info.id {
+                            if let Some(idx) = self.data.tracks.iter().position(|t| t.id == id) {
+                                // 引擎内预载直接续播时（seq 变化），同步 UI 队列位置与歌词
+                                let track_changed = self.last_engine_seq != 0
+                                    && self.last_engine_seq != snapshot.state.seq;
+                                self.current = Some(idx);
+                                if let Some(qpos) = self.queue.iter().position(|qid| *qid == id) {
+                                    self.queue_pos = qpos;
+                                }
+                                if track_changed {
+                                    self.lyrics_for = None;
+                                    self.request_lyrics(id);
+                                    self.save_session();
+                                }
                             }
                         }
                     }
-                }
-                if snapshot.state.seq != self.last_engine_seq || snapshot.state.playing != self.playing {
-                    dirty = true;
+                    if snapshot.state.seq != self.last_engine_seq
+                        || snapshot.state.playing != self.playing
+                    {
+                        dirty = true;
+                    }
+                    self.playing = snapshot.state.playing;
                 }
                 self.last_engine_seq = snapshot.state.seq;
-                self.playing = snapshot.state.playing;
-                if snapshot.pos != self.progress_ms {
+                if !self.dragging_progress && !local_starting && snapshot.pos != self.progress_ms {
                     dirty = true;
                     self.progress_ms = snapshot.pos;
                 }
@@ -1494,7 +1573,7 @@ impl MainWindow {
                     }
                 }
                 CoreEvent::LibraryChanged { .. } => {
-                    self.reload_library();
+                    self.library_reload_dirty = true;
                 }
                 CoreEvent::PlayerTrackEnded(payload) => {
                     let seq = payload.get("seq").and_then(|v| v.as_u64());
@@ -1580,27 +1659,35 @@ impl MainWindow {
         }
     }
 
-    fn reload_library(&mut self) {
-        let Some(core) = &self.core else {
-            return;
+    fn apply_library_data(
+        &mut self,
+        tracks: Vec<rgmusic_core::models::TrackMeta>,
+        playlists: Vec<crate::demo::UiPlaylist>,
+        initial: bool,
+    ) {
+        let current_id = if initial {
+            self.pending_resume
+                .map(|(id, _)| id)
+                .or(self.initial_session_track)
+                .filter(|id| *id > 0)
+        } else {
+            self.current_track().map(|t| t.id).filter(|id| *id > 0)
         };
-        let current_id = self.current_track().map(|t| t.id).filter(|id| *id > 0);
-        let tracks = core.list_tracks();
-        let playlists = core
-            .list_playlists()
-            .into_iter()
-            .map(|(id, name, count, track_ids)| crate::demo::UiPlaylist {
-                id,
-                name: name.into(),
-                count,
-                track_ids,
-            })
-            .collect();
         self.data = from_tracks(tracks, playlists);
         self.data_rev += 1;
         self.current = current_id
             .and_then(|id| self.data.tracks.iter().position(|t| t.id == id))
             .or_else(|| (!self.data.tracks.is_empty()).then_some(0));
+        if initial {
+            let matched_resume = self
+                .current_track()
+                .map(|t| Some(t.id) == current_id)
+                .unwrap_or(false);
+            if !matched_resume {
+                self.progress_ms = 0;
+                self.pending_resume = None;
+            }
+        }
         // Preserve the user's queue ordering across library reloads; only drop
         // deleted tracks and append newly discovered ones.
         let track_ids: HashSet<i64> = self
@@ -1626,10 +1713,12 @@ impl MainWindow {
             .and_then(|id| self.queue.iter().position(|qid| *qid == id))
             .unwrap_or(0);
         self.rebuild_shuffle_order();
-        if let Some(scan) = &mut self.scan {
-            scan.active = false;
+        if !initial {
+            if let Some(scan) = &mut self.scan {
+                scan.active = false;
+            }
+            self.show_toast(format!("曲库已更新：{} 首", self.data.tracks.len()).into());
         }
-        self.show_toast(format!("曲库已更新：{} 首", self.data.tracks.len()).into());
     }
 
     fn should_close_to_tray(&self) -> bool {
@@ -1642,7 +1731,10 @@ impl MainWindow {
     fn clear_online_qr(&mut self) {
         if let Some(qr) = self.online_qr.take() {
             if let Some(path) = qr.image_path {
-                let _ = std::fs::remove_file(path);
+                let key = format!("qr-remove:{}", path.display());
+                crate::async_persist::submit(key, Duration::from_millis(0), move || {
+                    let _ = std::fs::remove_file(path);
+                });
             }
         }
     }
@@ -1655,7 +1747,8 @@ impl MainWindow {
         _cx: &mut Context<Self>,
     ) -> bool {
         if !self.should_close_to_tray() {
-            self.save_session();
+            self.save_session_now();
+            crate::async_persist::flush_all_now();
             self.clear_online_qr();
             return true;
         }
@@ -1664,7 +1757,14 @@ impl MainWindow {
             #[cfg(windows)]
             {
                 if self.hwnd != 0 {
-                    rgmusic_platform::win::show_window(self.hwnd, false);
+                    // `ShowWindow` dispatches WM_SIZE/WM_ACTIVATE synchronously; run it
+                    // after the current GPUI App borrow has been released so window
+                    // callbacks do not silently fail try_borrow_mut.
+                    let hwnd = self.hwnd;
+                    _cx.spawn(async move |_this, _cx| {
+                        rgmusic_platform::win::show_window(hwnd, false);
+                    })
+                    .detach();
                     true
                 } else {
                     false
@@ -1687,7 +1787,11 @@ impl MainWindow {
     fn show_main_window(&mut self, cx: &mut Context<Self>) {
         #[cfg(windows)]
         if self.hwnd != 0 {
-            rgmusic_platform::win::restore_window(self.hwnd);
+            let hwnd = self.hwnd;
+            cx.spawn(async move |_this, _cx| {
+                rgmusic_platform::win::restore_window(hwnd);
+            })
+            .detach();
         }
         cx.activate(true);
     }
@@ -1716,7 +1820,8 @@ impl MainWindow {
                 TrayAction::Next => self.next_track(false),
                 TrayAction::Prev => self.prev_track(),
                 TrayAction::Quit => {
-                    self.save_session();
+                    self.save_session_now();
+                    crate::async_persist::flush_all_now();
                     self.clear_online_qr();
                     cx.quit();
                 }
@@ -2024,6 +2129,10 @@ impl MainWindow {
         let Some(core) = &self.core else {
             return;
         };
+        // Invalidate any in-flight local play UI state; engine request tokens also
+        // supersede the background local play before it takes the transition lock.
+        self.local_play_req = 0;
+        self.local_play_inflight = None;
         let key = track.key();
         let title = track.title.clone();
         self.online_current = Some(track.clone());
@@ -2331,7 +2440,7 @@ impl MainWindow {
                 let track = self.online_tracks[idx].clone();
                 self.play_online(track);
             } else if let Some(core) = &self.core {
-                let _ = core.seek(0);
+                core.seek_async(0);
             }
             return;
         }
@@ -2401,25 +2510,15 @@ impl MainWindow {
             self.playing = false;
             return false;
         };
-        match core.play_track(id) {
-            Ok(()) => {
-                if let Some(pos) = resume_pos {
-                    let _ = core.seek(pos);
-                    self.progress_ms = pos;
-                }
-                self.playing = true;
-                self.fade_target = self.volume;
-                self.fade_remaining = 5;
-                core.set_volume_live(0.0);
-                self.save_session();
-                true
-            }
-            Err(e) => {
-                self.playing = false;
-                self.show_toast(format!("播放失败：{e}").into());
-                false
-            }
-        }
+        // Dispatch playback to the task pool; completion arrives via LocalPlayResult
+        // and is filtered by `local_play_req` so stale clicks never override newer ones.
+        let req = core.play_track_async(id, resume_pos);
+        self.local_play_req = req;
+        self.local_play_inflight = Some(req);
+        self.progress_ms = resume_pos.unwrap_or(0);
+        self.playing = true;
+        self.push_media_update();
+        true
     }
 
     fn request_lyrics(&mut self, id: i64) {
@@ -2491,10 +2590,13 @@ impl MainWindow {
     }
 
     fn save_taskbar_prefs(&self) {
-        save_taskbar_prefs(&TaskbarLyricPrefs {
+        let prefs = TaskbarLyricPrefs {
             enabled: self.taskbar_enabled,
             color: self.taskbar_color.clone(),
             display: self.taskbar_display.clone(),
+        };
+        crate::async_persist::submit("taskbar_prefs", Duration::from_millis(200), move || {
+            save_taskbar_prefs(&prefs)
         });
     }
 
@@ -2570,6 +2672,15 @@ impl MainWindow {
     }
 
     fn seek_from_x(&mut self, x: f32) {
+        self.seek_from_x_inner(x, true);
+    }
+
+    /// During drag only move the visual thumb; commit one seek on mouse release.
+    fn preview_seek_from_x(&mut self, x: f32) {
+        self.seek_from_x_inner(x, false);
+    }
+
+    fn seek_from_x_inner(&mut self, x: f32, commit: bool) {
         let bounds = self.progress_bounds.get();
         let width = bounds.size.width.as_f32();
         if width <= 0.0 {
@@ -2577,7 +2688,18 @@ impl MainWindow {
         }
         let fraction = ((x - bounds.origin.x.as_f32()) / width).clamp(0.0, 1.0);
         let target = (self.current_duration() as f32 * fraction) as u64;
-        self.seek_to(target);
+        if commit {
+            self.seek_to(target);
+        } else {
+            self.progress_ms = target;
+            self.pending_seek_commit = true;
+        }
+    }
+
+    fn commit_pending_seek(&mut self) {
+        if std::mem::take(&mut self.pending_seek_commit) {
+            self.seek_to(self.progress_ms);
+        }
     }
 
     fn volume_from_x(&mut self, x: f32) {
@@ -2591,13 +2713,12 @@ impl MainWindow {
     }
 
     fn seek_to(&mut self, ms: u64) {
+        self.pending_seek_commit = false;
         let ms = ms.min(self.current_duration());
         self.progress_ms = ms;
         if let Some(core) = &self.core {
             if !self.is_demo() {
-                if let Err(e) = core.seek(ms) {
-                    self.show_toast(format!("跳转失败：{e}").into());
-                }
+                core.seek_async(ms);
             }
         }
         self.save_session();
@@ -2643,15 +2764,11 @@ impl MainWindow {
     /// resident for the whole process lifetime.
     fn close_desktop_lyrics(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.desktop_handle.take() {
-            #[cfg(windows)]
-            let hwnd = self.desktop_lyrics.hwnd();
             self.desktop_lyrics.set_visible(false);
-            #[cfg(windows)]
-            if hwnd != 0 {
-                rgmusic_platform::win::show_window(hwnd, false);
-            }
             #[cfg(target_os = "linux")]
             self.desktop_lyrics.sync_x11_overlay();
+            // Removing the window destroys its native HWND directly; no synchronous
+            // ShowWindow message-pumping call is needed inside the App borrow.
             let _ = cx.update_window(handle.into(), |_, window, _| window.remove_window());
         }
         self.desktop_opening = false;
@@ -2675,7 +2792,10 @@ impl MainWindow {
         if hwnd != 0 {
             if self.desktop_lyrics.visible() && self.desktop_lyrics.locked() {
                 self.desktop_lyrics.set_locked(false);
-                rgmusic_platform::win::configure_lyrics_window(hwnd, false);
+                cx.spawn(async move |_this, _cx| {
+                    rgmusic_platform::win::configure_lyrics_window(hwnd, false);
+                })
+                .detach();
                 self.show_toast("桌面歌词已解锁".into());
             } else if self.desktop_lyrics.visible() {
                 self.close_desktop_lyrics(cx);
@@ -2683,8 +2803,11 @@ impl MainWindow {
                 return;
             } else {
                 self.desktop_lyrics.set_locked(false);
-                rgmusic_platform::win::configure_lyrics_window(hwnd, false);
-                rgmusic_platform::win::show_window(hwnd, true);
+                cx.spawn(async move |_this, _cx| {
+                    rgmusic_platform::win::configure_lyrics_window(hwnd, false);
+                    rgmusic_platform::win::show_window(hwnd, true);
+                })
+                .detach();
                 self.desktop_lyrics.set_visible(true);
                 self.update_desktop_lyrics();
             }
@@ -2750,10 +2873,11 @@ impl MainWindow {
                         this.desktop_opening = false;
                         let hwnd = this.desktop_lyrics.hwnd();
                         if hwnd != 0 {
-                            rgmusic_platform::win::configure_lyrics_window(
-                                hwnd,
-                                this.desktop_lyrics.locked(),
-                            );
+                            let locked = this.desktop_lyrics.locked();
+                            cx.spawn(async move |_this, _cx| {
+                                rgmusic_platform::win::configure_lyrics_window(hwnd, locked);
+                            })
+                            .detach();
                         }
                         this.update_desktop_lyrics();
                         cx.notify();
@@ -2775,19 +2899,26 @@ impl MainWindow {
     fn toggle_mini(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dragging_volume = false;
         self.dragging_progress = false;
+        self.pending_seek_commit = false;
         cx.notify();
         if self.mini_mode {
             self.mini_mode = false;
             if let Some(geometry) = self.normal_geometry.take() {
                 window.resize(size(px(geometry.width), px(geometry.height)));
                 #[cfg(windows)]
-                rgmusic_platform::win::set_window_rect(
-                    self.hwnd,
-                    geometry.x,
-                    geometry.y,
-                    geometry.width,
-                    geometry.height,
-                );
+                {
+                    let hwnd = self.hwnd;
+                    cx.spawn(async move |_this, _cx| {
+                        rgmusic_platform::win::set_window_rect(
+                            hwnd,
+                            geometry.x,
+                            geometry.y,
+                            geometry.width,
+                            geometry.height,
+                        );
+                    })
+                    .detach();
+                }
             }
         } else {
             self.normal_geometry = Some(self.geometry);
@@ -2851,7 +2982,10 @@ impl MainWindow {
 
     fn set_skin_opacity(&mut self, opacity: u8) {
         self.skin_opacity = opacity.clamp(30, 100);
-        AppearancePrefs::update(|prefs| prefs.skin_opacity = self.skin_opacity);
+        let value = self.skin_opacity;
+        crate::async_persist::submit("skin_opacity", Duration::from_millis(200), move || {
+            AppearancePrefs::update(|prefs| prefs.skin_opacity = value);
+        });
     }
 
     fn toggle_skin_fx(&mut self) {
@@ -2862,27 +2996,45 @@ impl MainWindow {
         }
     }
 
-    fn choose_custom_skin(&mut self) {
-        #[cfg(windows)]
-        {
-            let picked = rfd::FileDialog::new()
-                .add_filter("Image", &["png", "jpg", "jpeg", "webp", "bmp"])
-                .pick_file();
-            if let Some(path) = picked {
-                if let Some(core) = &self.core {
+    fn choose_custom_skin(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: None,
+        });
+        cx.spawn(async move |this, cx| {
+            let picked = match rx.await {
+                Ok(Ok(paths)) => paths,
+                Ok(Err(err)) => {
+                    log::warn!("[dialog] skin image picker failed: {err}");
+                    let _ = this.update(cx, |this, _| {
+                        this.show_toast(format!("皮肤选择失败：{err}").into());
+                    });
+                    None
+                }
+                Err(_) => None,
+            };
+            let Some(path) = picked.and_then(|paths| paths.into_iter().next()) else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if let Some(core) = &this.core {
                     core.prepare_skin_image_async(path.to_string_lossy().into_owned());
                 } else {
-                    self.custom_skin = Some(path.to_string_lossy().into_owned());
-                    self.theme.skin = None;
-                    self.theme.save();
+                    this.custom_skin = Some(path.to_string_lossy().into_owned());
+                    this.theme.skin = None;
+                    this.theme.save();
                     AppearancePrefs::update(|prefs| {
-                        prefs.custom_skin = self.custom_skin.clone();
+                        prefs.custom_skin = this.custom_skin.clone();
                         prefs.skin = None;
                     });
-                    self.show_toast("自定义皮肤已应用".into());
+                    this.show_toast("自定义皮肤已应用".into());
                 }
-            }
-        }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn clear_custom_skin(&mut self) {
@@ -2973,7 +3125,7 @@ impl MainWindow {
             .unwrap_or(1.0);
         self.speed = next;
         if let Some(core) = &self.core {
-            let _ = core.set_speed(next);
+            core.set_speed(next);
         }
         self.show_toast(format!("播放速度 {next}x").into());
     }
@@ -2987,27 +3139,12 @@ impl MainWindow {
             return;
         }
         if let Some(core) = &self.core {
-            match core.create_playlist(&name) {
-                Ok(id) => {
-                    self.data.playlists = core
-                        .list_playlists()
-                        .into_iter()
-                        .map(|(id, name, count, track_ids)| crate::demo::UiPlaylist {
-                            id,
-                            name: name.into(),
-                            count,
-                            track_ids,
-                        })
-                        .collect();
-                    self.data_rev += 1;
-                    self.new_playlist_open = false;
-                    self.nav = Nav::Playlist(id);
-                    self.playlist_input.update(cx, |input, cx| input.set_text("", window, cx));
-                    self.focus_handle.focus(window, cx);
-                    self.show_toast(format!("已创建歌单「{name}」").into());
-                }
-                Err(err) => self.show_toast(format!("创建歌单失败：{err}").into()),
-            }
+            // Close the dialog immediately and create on the background pool;
+            // PlaylistCreated signal updates nav/list or reopens on error.
+            self.new_playlist_open = false;
+            self.playlist_input.update(cx, |input, cx| input.set_text("", window, cx));
+            self.focus_handle.focus(window, cx);
+            core.create_playlist_async(&name);
         } else {
             let next_id = self
                 .data
@@ -3181,17 +3318,15 @@ impl MainWindow {
         }
     }
 
-    fn save_session(&self) {
-        let Some(core) = &self.core else {
-            return;
-        };
+    fn current_session_snapshot(&self) -> Option<(std::path::PathBuf, PlaySession)> {
+        let core = self.core.as_ref()?;
         let track_id = self
             .current_track()
             .filter(|t| !t.is_demo && t.id > 0)
             .map(|t| t.id);
-        play_session::save(
-            core.app_data(),
-            &PlaySession {
+        Some((
+            core.app_data().clone(),
+            PlaySession {
                 track_id,
                 pos_ms: self.progress_ms,
                 volume: self.volume,
@@ -3200,25 +3335,23 @@ impl MainWindow {
                 repeat: if self.repeat_one { 2 } else if self.repeat { 1 } else { 0 },
                 was_playing: self.playing,
             },
-        );
+        ))
     }
 
-    fn open_folder_picker(&mut self) {
-        #[cfg(windows)]
-        {
-            let tx = self.folder_tx.clone();
-            std::thread::spawn(move || {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_title("选择音乐文件夹")
-                    .pick_folder()
-                {
-                    let _ = tx.send_blocking(path);
-                }
+    fn save_session(&self) {
+        let Some((dir, session)) = self.current_session_snapshot() else {
+            return;
+        };
+        crate::async_persist::submit("play_session", Duration::from_millis(300), move || {
+            play_session::save(&dir, &session);
+        });
+    }
+
+    fn save_session_now(&self) {
+        if let Some((dir, session)) = self.current_session_snapshot() {
+            crate::async_persist::replace_now("play_session", move || {
+                play_session::save(&dir, &session);
             });
-        }
-        #[cfg(not(windows))]
-        {
-            self.show_toast("当前平台暂不支持文件夹选择".into());
         }
     }
 
@@ -3441,13 +3574,15 @@ impl MainWindow {
         self.library_tools_open = false;
         self.hotkey_capture = None;
         self.dragging_progress = false;
+        self.pending_seek_commit = false;
         self.dragging_volume = false;
         self.clear_online_qr();
         self.focus_handle.focus(window, cx);
         cx.notify();
     }
     fn on_quit(&mut self, _: &QuitApp, _window: &mut Window, cx: &mut Context<Self>) {
-        self.save_session();
+        self.save_session_now();
+        crate::async_persist::flush_all_now();
         self.clear_online_qr();
         cx.quit();
     }
@@ -4132,8 +4267,8 @@ impl MainWindow {
                                 .text_color(t.text_muted)
                                 .cursor_pointer()
                                 .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
-                                .on_click(cx.listener(|this, _, _, _| {
-                                    this.import_playlist_m3u();
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.import_playlist_m3u(cx);
                                 }))
                                 .child("M3U"),
                         )
@@ -6392,7 +6527,7 @@ impl MainWindow {
                                     .child(
                                         ui::button("skin-custom", "选择图片", t, ui::ButtonKind::Ghost)
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.choose_custom_skin();
+                                                this.choose_custom_skin(cx);
                                                 cx.notify();
                                             })),
                                     )
@@ -6514,7 +6649,10 @@ impl MainWindow {
                                     this.desktop_lyrics.set_locked(locked);
                                     let hwnd = this.desktop_lyrics.hwnd();
                                     if hwnd != 0 {
-                                        rgmusic_platform::win::configure_lyrics_window(hwnd, locked);
+                                        cx.spawn(async move |_this, _cx| {
+                                            rgmusic_platform::win::configure_lyrics_window(hwnd, locked);
+                                        })
+                                        .detach();
                                     }
                                     this.desktop_lyrics.sync_x11_overlay();
                                     this.show_toast(if locked { "桌面歌词已锁定".into() } else { "桌面歌词已解锁".into() });
@@ -7340,12 +7478,13 @@ impl MainWindow {
                                                             cx.notify();
                                                         }),
                                                     )
-                                                    .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
+                                                        .on_mouse_move(cx.listener(|this, event: &gpui::MouseMoveEvent, _, cx| {
                                                         if this.dragging_progress {
                                                             if event.pressed_button != Some(MouseButton::Left) {
                                                                 this.dragging_progress = false;
+                                                                this.commit_pending_seek();
                                                             } else {
-                                                                this.seek_from_x(event.position.x.as_f32());
+                                                                this.preview_seek_from_x(event.position.x.as_f32());
                                                             }
                                                             cx.notify();
                                                         }
@@ -7353,6 +7492,7 @@ impl MainWindow {
                                                     .on_mouse_up(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
+                                                            this.commit_pending_seek();
                                                             this.dragging_progress = false;
                                                             cx.notify();
                                                         }),
@@ -7360,6 +7500,7 @@ impl MainWindow {
                                                     .on_mouse_up_out(
                                                         MouseButton::Left,
                                                         cx.listener(|this, _, _, cx| {
+                                                            this.commit_pending_seek();
                                                             this.dragging_progress = false;
                                                             cx.notify();
                                                         }),
@@ -7831,7 +7972,7 @@ impl MainWindow {
                                                     .child(
                                                         ui::button("sp-custom", "自定义图片", t, ui::ButtonKind::Secondary)
                                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.choose_custom_skin();
+                                                                this.choose_custom_skin(cx);
                                                                 cx.notify();
                                                             })),
                                                     )
@@ -8680,7 +8821,7 @@ impl MainWindow {
                     ui::button("upd-open", "打开下载页", t, ui::ButtonKind::Secondary).on_click(
                         cx.listener(move |this, _, window, cx| {
                             if !url.is_empty() {
-                                let _ = rgmusic_platform::opener::open_url(&url);
+                                cx.open_url(&url);
                             }
                             this.update_info = None;
                             this.focus_handle.focus(window, cx);
@@ -8783,7 +8924,7 @@ impl MainWindow {
                                         .child(
                                             ui::button("modal-pick", "选择文件夹", t, ui::ButtonKind::Primary)
                                                 .on_click(cx.listener(|this, _, window, cx| {
-                                                    this.open_folder_picker();
+                                                    this.pick_library_folder(cx);
                                                     this.import_modal = false;
                                                     this.focus_handle.focus(window, cx);
                                                     cx.notify();
@@ -9015,23 +9156,6 @@ impl MainWindow {
         }
         root.into_any_element()
     }
-}
-
-static QR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-fn decode_qr_image(data_url: &str) -> Option<PathBuf> {
-    use base64::Engine;
-    let raw = data_url
-        .strip_prefix("data:image/png;base64,")
-        .unwrap_or(data_url);
-    let bytes = base64::engine::general_purpose::STANDARD.decode(raw).ok()?;
-    let seq = QR_SEQ.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!(
-        "rgmusic-qr-{}-{seq}.png",
-        std::process::id()
-    ));
-    std::fs::write(&path, bytes).ok()?;
-    Some(path)
 }
 
 fn format_time(ms: u64) -> String {
@@ -9316,6 +9440,7 @@ impl Render for MainWindow {
                                 let _ = weak.update(cx, |this, cx| {
                                     if event.pressed_button != Some(MouseButton::Left) {
                                         if this.dragging_progress || this.dragging_volume {
+                                            this.commit_pending_seek();
                                             this.dragging_progress = false;
                                             this.dragging_volume = false;
                                             cx.notify();
@@ -9323,7 +9448,7 @@ impl Render for MainWindow {
                                         return;
                                     }
                                     if this.dragging_progress {
-                                        this.seek_from_x(event.position.x.as_f32());
+                                        this.preview_seek_from_x(event.position.x.as_f32());
                                         cx.notify();
                                     }
                                     if this.dragging_volume {
@@ -9341,6 +9466,7 @@ impl Render for MainWindow {
                                 }
                                 let _ = weak.update(cx, |this, cx| {
                                     if this.dragging_progress || this.dragging_volume {
+                                        this.commit_pending_seek();
                                         this.dragging_progress = false;
                                         this.dragging_volume = false;
                                         cx.notify();
@@ -9397,6 +9523,43 @@ fn save_taskbar_prefs(prefs: &TaskbarLyricPrefs) {
 #[cfg(test)]
 mod tests {
     use super::{queue_play_next, queue_remove_item, reorder_queue, QueueRemoveEffect};
+
+    #[test]
+    fn ui_and_bridge_sources_avoid_blocking_dialogs_and_sync_playback() {
+        let sources = [
+            include_str!("main_window.rs"),
+            include_str!("main_window/extra.rs"),
+            include_str!("desktop_lyrics.rs"),
+        ];
+        let needles = [
+            ["r", "fd::"].concat(),
+            ["FileDialog", "::new"].concat(),
+            ["core", ".play_track("].concat(),
+            ["core", ".seek("].concat(),
+            ["core", ".create_playlist("].concat(),
+            ["core", ".add_folder("].concat(),
+            ["decode_qr", "_image("].concat(),
+            ["service", ".list_tracks("].concat(),
+            ["service", ".list_playlists("].concat(),
+            ["core", ".list_tracks("].concat(),
+            ["core", ".list_playlists("].concat(),
+            ["sleep_deadline_get", "("].concat(),
+            ["migrate_cover", "_thumbs"].concat(),
+        ];
+        for src in sources {
+            for needle in &needles {
+                assert!(
+                    !src.contains(needle.as_str()),
+                    "blocking call pattern `{needle}` must not appear in UI sources"
+                );
+            }
+        }
+        let legacy_needle = ["migrate", "_legacy"].concat();
+        assert!(
+            !include_str!("core_service.rs").contains(legacy_needle.as_str()),
+            "legacy keyring migration must stay removed"
+        );
+    }
 
     #[test]
     fn reorder_moves_current_track_and_updates_position() {

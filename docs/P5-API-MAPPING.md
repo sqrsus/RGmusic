@@ -68,7 +68,8 @@
 | lyrics.rs | `search_local_lyric_candidates` | UI 已接入 |
 | lyrics.rs | `apply_local_lyric_candidate` | UI 已接入 |
 | lyrics.rs | `clear_local_lyric_match` | UI 已接入 |
-| lyrics.rs | `export_local_lyric` | UI 已接入 |
+| lyrics.rs | `export_lyric_to_file` | UI 已接入 |
+| lyrics.rs | `export_local_lyric` | 核心已映射 |
 | navidrome.rs | `navidrome_save` | UI 已接入 |
 | navidrome.rs | `navidrome_connect` | UI 已接入 |
 | navidrome.rs | `navidrome_forget` | UI 已接入 |
@@ -102,7 +103,7 @@
 | playback.rs | `list_output_devices` | UI 已接入 |
 | playback.rs | `set_output_device` | UI 已接入 |
 | playback.rs | `engine_preload_next` | 核心已映射 |
-| playback.rs | `play_track` | UI 已接入 |
+| playback.rs | `play_track` | 核心已映射 |
 | playback.rs | `set_wasapi_exclusive` | UI 已接入 |
 | playback.rs | `play_pause` | 核心已映射 |
 | playback.rs | `get_play_state` | 核心已映射 |
@@ -196,4 +197,4 @@
 | window.rs | `get_app_info` | UI 已接入 |
 | window.rs | `open_url` | UI 已接入 |
 
-合计 188 个公开 API：UI 已接入 160 个，核心已映射 28 个。
+合计 189 个公开 API：UI 已接入 159 个，核心已映射 30 个。

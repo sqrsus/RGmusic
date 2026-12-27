@@ -159,35 +159,6 @@ pub fn gc_orphan_covers(app_data: &Path, referenced_paths: &HashSet<String>) {
     }
 }
 
-/// 为存量 600px 封面补生成 160px 列表缩略图（升级旧库的一次性后台迁移）。
-/// 补齐前前端对缺失小图的封面自动回退到原图，功能不受影响
-pub fn migrate_cover_thumbs(app_data: &Path) {
-    let app_data = app_data.to_path_buf();
-    std::thread::spawn(move || {
-        let dir = app_data.join("covers");
-        let Ok(entries) = fs::read_dir(&dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if !name.ends_with(".jpg") || name.ends_with("_s.jpg") {
-                continue;
-            }
-            let stem = name.strip_suffix(".jpg").unwrap_or(name);
-            let small = dir.join(format!("{stem}_s.jpg"));
-            if small.exists() {
-                continue;
-            }
-            if let Ok(img) = image::open(&p) {
-                publish_jpeg(&small, &img.thumbnail(160, 160));
-            }
-        }
-    });
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

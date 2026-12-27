@@ -128,26 +128,35 @@ impl CoreService {
     // Sleep timer persistence
     // -----------------------------------------------------------------------
 
-    /// Read persisted sleep deadline (epoch milliseconds), if any.
-    pub fn sleep_deadline_get(&self) -> Option<u64> {
-        let conn = self.core.db.lock();
-        db::get_setting(&conn, "sleep_deadline_ms")
-            .and_then(|raw| raw.parse::<u64>().ok())
-            .filter(|ms| *ms > 0)
+    /// Read persisted sleep deadline (epoch milliseconds) on the task pool.
+    pub fn sleep_deadline_get_async(&self) {
+        let core = self.core.clone();
+        let tx = self.signal_tx.clone();
+        spawn_task(move || {
+            let ms = {
+                let conn = core.db.lock();
+                db::get_setting(&conn, "sleep_deadline_ms")
+                    .and_then(|raw| raw.parse::<u64>().ok())
+                    .filter(|ms| *ms > 0)
+            };
+            let _ = tx.send_blocking(CoreSignal::SleepDeadline(ms));
+        });
     }
 
     /// Persist and arm/clear the sleep deadline in both core engine and settings.
     pub fn sleep_deadline_set(&self, epoch_ms: u64) {
-        {
-            let conn = self.core.db.lock();
+        // Arm the in-memory timer immediately; SQLite persistence runs on the task pool.
+        self.set_sleep_deadline(epoch_ms);
+        let core = self.core.clone();
+        spawn_task(move || {
+            let conn = core.db.lock();
             if epoch_ms == 0 {
                 // Setting an empty value keeps the key present but inert.
                 db::set_setting(&conn, "sleep_deadline_ms", "");
             } else {
                 db::set_setting(&conn, "sleep_deadline_ms", &epoch_ms.to_string());
             }
-        }
-        self.set_sleep_deadline(epoch_ms);
+        });
     }
 
     // -----------------------------------------------------------------------
@@ -359,10 +368,10 @@ impl CoreService {
         });
     }
 
-    pub fn lyric_export(&self, track_id: i64, mode: String, payload: LyricsPayload) {
-        self.run_unit(false, move |core| {
-            let path = pollster::block_on(rgmusic_core::api::export_local_lyric(
-                &core, track_id, mode, payload,
+    pub fn lyric_export(&self, dest_path: std::path::PathBuf, payload: LyricsPayload) {
+        self.run_unit(false, move |_core| {
+            let path = pollster::block_on(rgmusic_core::api::lyrics::export_lyric_to_file(
+                dest_path, payload,
             ))?;
             Ok(format!("歌词已导出：{path}"))
         });

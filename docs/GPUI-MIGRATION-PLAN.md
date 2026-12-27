@@ -542,7 +542,7 @@ RGmusic-gpui/
     2. **base URL 重定向改路径导致子目录被判越界**：配置 `/davlink/` 301 到 `/dav/` 后，目录项真实绝对路径为 `/dav/子目录`，原 `list_dir` 仅按配置 URL 前缀 `/davlink` 校验 containment 而拒绝进入子目录。已通过上述 `root_path_cache` 真实根解析修复（见 §21.2）。
   - 在线曲目封面回填：引擎快照轮询中当 `info.cover` 为已落盘本地图片且匹配当前曲目（`qid` 一致）时回填到 `online_current.cover`，使底栏缩略图、正在播放页大图与 SMTC（`file:///`）同步显示 WebDAV 封面。
 
-### 21.4 验证基线（本节最新）
+### 21.4 验证基线
 
 - 单元测试：`rgmusic-core` **115 passed / 0 failed / 26 ignored**，`rgmusic-app` **25 passed / 0 failed**（合计 **140 passed**），**0 warning**。其中 `webdav` 模块 5 项基于真实本地 TCP `MiniServer` 的单测覆盖：单重编码断言、RFC 2617 Digest 标准向量与引号内逗号解析、Basic PROPFIND/30s 缓存计数与强制刷新/同源 301 保持 PROPFIND 方法与 body/429 与 401 文案/UTF-8 与边车 LRC/封面缓存、跨端口 302 跨源不携带 `Authorization`、Digest-only 服务端独立重算验证通过、base URL 301 改路径后的真实根解析与子目录导航及根外拒绝。
 - 构建：Linux `cargo build -p rgmusic-app` 与 Windows `x86_64-pc-windows-gnu` check（`--locked` / 离线）均通过。
@@ -550,3 +550,58 @@ RGmusic-gpui/
   - 既有 P1~P5（demo 15+15+12+14+9=65 项）与 P5DB（非 demo SQLite 持久化 7 项）合计 **72/72 通过**（`P5` 以 `--demo` 运行；P5DB 自定义音源卡因下方新增 WebDAV 卡滚动总长变化，测试脚本改为按输入框像素动态定位后 7/7 通过）。
   - WebDAV 端到端专项 **32/32 断言全过**（两个本地真实 HTTP WebDAV 服务：Basic + `/davlink/` 301 重定向根与 Digest-only 根；覆盖不建旧备份表/标记断言、UI 填表添加与密码不入库、301 保持 PROPFIND、根/子目录/上级/根目录导航与含 `%` 空格路径单重编码、流式播放完整拉取 `wdav-*` 缓存并实际解码起播、边车 `.lrc` 拉取并在正在播放页显示 5 行歌词、目录封面落本地缓存并显示封面大图与底栏缩略图、点击「↓」下载落「下载音乐」且入库 `tracks` 标题正确/码率 1,411,000 bps/`downloaded=1`、Digest 401→207 保存与播放、第二服务器添加与 UI 删除）。
 - API 映射：`scripts/gen_p5_api_mapping.py` 重扫生成 `docs/P5-API-MAPPING.md`：**188 个公开 API：UI 已接入 160 个，核心已映射 28 个**（新增 6 个 `webdav_*` API 全部经 `CoreService` 接入界面）。
+
+## 22. 同步原生对话框、UI 线程阻塞与 GPUI App 重入借用专项治理
+
+### 22.1 审计结论与风险分级
+
+- **同步原生文件对话框（高危）**：UI 回调中调用 `rfd::FileDialog` 会在 Windows 同步 Win32 模态消息泵内重入 GPUI 事件分发。GPUI 的 `AppCell` 是 `RefCell<App>`，消息泵若再次分发回调触发 `AppCell::borrow_mut()` 直接 panic/abort。`main.rs` 启动前 `CoreService::init` 失败的 `MessageBoxW` 发生在 GPUI `application().run` 之前，App 尚未创建，予以保留。
+- **GPUI Windows 窗口回调的 `try_borrow_mut` 静默失败（高危）**：
+  - `on_resize` / `on_moved` 内部使用 `try_borrow_mut()` 并对错误 `.log_err()`，App 借用中若同步触发窗口尺寸/位置消息会静默丢失 bounds 更新。
+  - `on_window_should_close` 内部使用 `unwrap_or(true)`，App 借用冲突时默认放行关闭，绕过「最小化到托盘」逻辑。
+  - 因此所有同步 Win32 消息泵调用（`ShowWindow` / `SetWindowPos` / `SetForegroundWindow` 等：`show_window`、`restore_window`、`set_window_rect`、`configure_lyrics_window`）不得直接在 GPUI 回调（持有 `App` 借用）内执行。
+  - 安全项：`window.resize` 在 GPUI Windows 实现内已自行 `executor.spawn` 异步执行；`zoom_window` / `minimize_window` / `toggle_maximize` 走 `ShowWindowAsync`；`cx.open_url` 走后台线程池；`cx.prompt_for_paths` / `cx.prompt_for_new_path` 在独立 `windows-native-dialog` COM STA 线程运行并由前台 executor 异步泵消息（带 `DialogOwner` 串行锁、窗口关闭自动取消），不阻塞 UI、不重借 `App`。
+- **UI 线程同步阻塞点（中高）**：
+  - 本地曲目点击同步 `play_track`（抢 `engine.transition_mu`、打开音频输出设备、读标签、写播放统计），`seek` 同步重建解码器，`resume` / `stop` 争抢 `transition_mu`。
+  - `MainWindow::new` 窗口构造阶段同步全量 `list_tracks()` + `list_playlists()`（含 N+1 歌单条目查询）及同步 `sleep_deadline_get()`。
+  - 曲库变更信号在单次 `tick` 内多次串行同步重载曲库；扫描期间批量写锁导致 UI 等待 `db.lock()`。
+  - 音量、EQ、倍速拖动与进度条拖动高频直接写 SQLite / 落盘 `play_session.json` / 窗口几何 JSON / 桌面歌词几何 / 皮肤透明度 / 任务栏偏好。
+  - 扫码二维码 base64 解码与 PNG 写临时文件在 UI 线程执行；退出路径未同步排空已排队的防抖持久化任务；桌面歌词关闭前多余 `ShowWindow(false)` 触发一次同步消息泵。
+  - 凭据启动迁移 `credentials::migrate_legacy` 在启动路径同步访问 keyring/Secret Service DBus；封面缩略图旧库迁移 `migrate_cover_thumbs` 残留；歌词导出忽略用户在保存对话框中选定的路径。
+
+### 22.2 改造方案
+
+- **原生对话框全异步化并彻底移除 `rfd`**：
+  - `Cargo.toml` / `Cargo.lock` 删除 `rfd = "0.15"` 及传递依赖；7 处文件/目录/保存对话框统一走 `cx.prompt_for_paths` / `cx.prompt_for_new_path` + `cx.spawn`（GPUI 异步结果回前台 executor 再 `this.update` 更新 UI，不重借 `App`）。
+  - 取消操作（`Ok(None)` 或 channel 关闭 `Err(_)`）静默处理；portal/系统对话框失败（`Ok(Err(e))`）弹中文 toast 提示。受平台 `can_select_mixed_files_and_dirs() == false` 限制，「导入」与「添加文件夹」保持分开选择。
+- **Win32 调用统一延后到 `App` 借用释放后**：
+  - 主窗 `show_main_window`（`restore_window`）、最小化到托盘隐藏、桌面歌词开关/锁定配置（`configure_lyrics_window` / `show_window`）、迷你模式 `set_window_rect`、桌面歌词初始化与锁定按钮全部改为 `cx.spawn(async move |_this, _cx| { ... }).detach()`，在当前 GPUI `App::update` 结束、`AppCell` 借用释放后由前台 executor 执行。
+  - 关闭桌面歌词直接 `window.remove_window()` 销毁 HWND，删除关闭前冗余 `ShowWindow(false)`。
+- **播放与跳转全异步 + 单调令牌防乱序**：
+  - 新增 `CoreService::play_track_async(id, resume_pos)`：UI 线程只分配单调 `req` 并立即返回；任务池 worker 执行 `begin_request(req)`、`engine.play_requested`、可选断点 `seek` 与 `record_play`（写 `stats`），完成后发 `CoreSignal::LocalPlayResult { req, resume_pos, error }`。UI 只接受 `req == self.local_play_req` 的结果，发起在线播放会清空本地 `req` 使旧响应失效；异步起播途中（`local_play_inflight.is_some()`）与拖动进度时不被引擎快照回写覆盖。
+  - `seek_async` 在 UI 线程预取 `engine.reserve_seek()` ticket 再后台执行 `engine.seek`，旧 seek 自动失效。`resume` / `stop` / `set_preload`（带单调 `revision`）/ `PRAGMA shrink_memory` / 喜欢写库 / 睡眠定时落盘 / 添加文件夹（`add_folder_async`）/ 新建歌单（`create_playlist_async`）/ 歌词导出全部移至后台任务池。`pause` 不抢 `transition_mu`（原子量 + `sink.read()` + SMTC channel）保持同步即时响应。
+  - 删除 `CoreService` 同步入口 `play_track`、`seek`、`create_playlist`、`list_tracks`、`list_playlists`、`sleep_deadline_get` 等，从接口层面防止 UI 误用。
+- **曲库加载与启动零同步查库**：
+  - `reload_library_async` 使用 `library_load_gate: Arc<Mutex<(inflight, dirty)>>` 合并并发重载为「最多一个在跑 + 一个补跑」；`tick` 内 `LibraryReloaded` / `LibraryChanged` 只置 dirty 标记，信号循环结束后统一触发一次。
+  - `MainWindow::new` 真实曲库初始 `data` 置空，构造后异步发起 `reload_library_async` 与 `sleep_deadline_get_async`；首屏 `LibraryLoaded`（`initial=true`）静默恢复会话 `current` / `progress_ms` / `pending_resume`，不弹「曲库已更新」toast、不干扰进行中的扫描状态。
+- **单例合并防抖持久化队列（新增 `crates/rgmusic-app/src/async_persist.rs`）**：
+  - 独立后台线程 `rgmusic-persist` 配合 `Mutex + Condvar + exec_lock`；`submit(key, delay, job)` 同 key 覆盖旧闭包并递增 `latest_gen`，过期任务自动丢弃；锁顺序恒为 `exec_lock -> inner`。
+  - 接入项：`play_session.json`（300ms）、主窗几何（300ms）、桌面歌词几何（300ms）、SQLite 的 `volume`/`eq_gains`/`speed` 设置（200ms）、皮肤透明度（200ms）、任务栏偏好（200ms）、二维码临时文件删除。
+  - `save_session_now`（`replace_now` 覆盖队列旧任务并立即执行）与退出路径 `flush_all_now()`（按 `latest_gen` 跳过已取代任务，排空执行所有到期与未到期任务）保证 `TrayAction::Quit`、`Ctrl+Q` 和真实窗口关闭退出时最后状态零丢失、无旧任务乱序回写。
+- **扫码、歌词导出与旧迁移清理**：
+  - 二维码在 worker 内完成 base64 解码与临时 PNG 写入（`QR_SEQ` 原子序号防同名覆盖），信号只传 `image_path`。
+  - 新增 `rgmusic_core::api::lyrics::export_lyric_to_file(dest, payload)` 写入用户在保存对话框中选定的路径。
+  - 删除 `credentials::migrate_legacy`（含启动 keyring/DBus 同步访问）与旧库封面缩略图迁移 `migrate_cover_thumbs`（新封面在 `save_cover` 时已直接生成 `_s.jpg`）。
+
+### 22.3 回归防护与测试
+
+- 新增源码守护单测 `ui_and_bridge_sources_avoid_blocking_dialogs_and_sync_playback`：静态断言 UI 源文件不含 `rfd` / `FileDialog`、同步 `core.play_track/seek/create_playlist/add_folder/list_tracks/list_playlists`、同步 `sleep_deadline_get`、`decode_qr_image`、`migrate_cover_thumbs`，以及 `core_service.rs` 不含旧凭据迁移残留。
+- 非 demo 本地真实音频专项 E2E：为避免沙箱无声卡 ALSA `null` PCM 不按实时速率消费采样（瞬间排空 40s WAV 触发连跳下一首），测试环境采用免 root 解压运行的 PulseAudio `module-null-sink`（真实单调时钟节拍）提供 `pcm.!default type pulse`。
+
+### 22.4 验证基线（本节最新）
+
+- 单元测试：`rgmusic-core` **115 passed / 0 failed / 26 ignored**，`rgmusic-app` **29 passed / 0 failed**（基线 25 + 新增 3 项 `async_persist` 单测 + 1 项源码守护测试，合计 **144 passed**），**0 warning**。
+- 构建与交叉检查：Linux `cargo build -p rgmusic-app --offline` 通过、0 warning；Windows `x86_64-pc-windows-gnu` 交叉检查通过（`wincheck_gnu_exit=0`、0 warning）。
+- Xvfb 实机回归（串行）：P1 **15/15**、P2 **15/15**、P3 **12/12**、P4 **14/14**、P5（`--demo`）**9/9**、P5DB（非 demo）**7/7**（合计 **72/72**）；WebDAV E2E **32/32**。
+- 非 demo 本地真实音频专项 E2E **8/8 通过**：初始异步曲库加载、点击第 1 行异步起播并写 `stats` 与 session、进度条按下跳一次 + 按住拖动只预览不提交 session seek + 松手单次提交到目标位置（20s 目标实测 19912ms）、点击第 2 行切歌、连发 3 次音量 DB 防抖合并只落最新值、Space 暂停/恢复（进度随真实时间推进）、Ctrl+Q 立即退出并同步 flush 200ms 防抖窗口内未落盘的音量写。
+- API 映射：`scripts/gen_p5_api_mapping.py` 重扫生成 `docs/P5-API-MAPPING.md`：**189 个公开 API：UI 已接入 159 个，核心已映射 30 个**（新增 `export_lyric_to_file` 经 `CoreService::lyric_export` 接入 UI；本地点播 UI 改走 `engine.play_requested` 异步封装，`playback::play_track` 包装函数归入核心已映射）。

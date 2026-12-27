@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 
 use gpui::prelude::*;
-use gpui::{deferred, div, px, rgba, AnyElement, Context, FontWeight, KeyDownEvent, MouseButton, SharedString, Window};
+use gpui::{deferred, div, px, rgba, AnyElement, Context, FontWeight, KeyDownEvent, MouseButton, PathPromptOptions, SharedString, Window};
 use rgmusic_core::api::playlists::QueueRow;
 use rgmusic_core::host::{GlobalHotkeysConfig, GLOBAL_ACTIONS};
 use serde_json::Value;
@@ -17,71 +17,61 @@ use super::{MainWindow, Nav};
 
 mod online_extra;
 
-#[cfg(windows)]
-fn pick_m3u_export(default_name: &str) -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .set_file_name(default_name)
-        .add_filter("M3U 播放列表", &["m3u", "m3u8"])
-        .save_file()
-}
-
-#[cfg(not(windows))]
-fn pick_m3u_export(_: &str) -> Option<PathBuf> {
-    log::warn!("[dialog] M3U export dialog requires Windows");
-    None
-}
-
-#[cfg(windows)]
-fn pick_m3u_import() -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .add_filter("M3U 播放列表", &["m3u", "m3u8"])
-        .pick_file()
-}
-
-#[cfg(not(windows))]
-fn pick_m3u_import() -> Option<PathBuf> {
-    log::warn!("[dialog] M3U import dialog requires Windows");
-    None
-}
-
-#[cfg(windows)]
-fn pick_lrc_export(default_name: &str) -> Option<PathBuf> {
-    rfd::FileDialog::new()
-        .set_file_name(default_name)
-        .add_filter("LRC 歌词", &["lrc"])
-        .save_file()
-}
-
-#[cfg(not(windows))]
-fn pick_lrc_export(_: &str) -> Option<PathBuf> {
-    log::warn!("[dialog] LRC export dialog requires Windows");
-    None
-}
-
-#[cfg(windows)]
-fn pick_folder(title: &str, start_dir: &str) -> Option<PathBuf> {
-    let mut dialog = rfd::FileDialog::new().set_title(title);
-    if !start_dir.is_empty() {
-        dialog = dialog.set_directory(start_dir);
+/// Runs GPUI's native path prompt asynchronously. The prompt is executed on
+/// the platform's dialog thread; it must never be called with a blocking
+/// dialog API from a UI callback (that re-enters the app while GPUI still
+/// holds its mutable borrow and aborts the process).
+fn prompt_paths(
+    cx: &mut Context<MainWindow>,
+    files: bool,
+    directories: bool,
+    multiple: bool,
+) -> impl std::future::Future<Output = Result<Option<Vec<PathBuf>>, String>> + 'static {
+    let rx = cx.prompt_for_paths(PathPromptOptions {
+        files,
+        directories,
+        multiple,
+        prompt: None,
+    });
+    async move {
+        match rx.await {
+            Ok(Ok(paths)) => Ok(paths),
+            Ok(Err(err)) => {
+                log::warn!("[dialog] path prompt failed: {err}");
+                Err(format!("无法打开文件选择对话框：{err}"))
+            }
+            // Channel dropped (e.g. window closed): do not toast after teardown.
+            Err(_) => Ok(None),
+        }
     }
-    dialog.pick_folder()
 }
 
-#[cfg(not(windows))]
-fn pick_folder(_: &str, _: &str) -> Option<PathBuf> {
-    log::warn!("[dialog] folder picker requires Windows");
-    None
+fn prompt_save_path(
+    cx: &mut Context<MainWindow>,
+    directory: &std::path::Path,
+    suggested_name: &str,
+) -> impl std::future::Future<Output = Result<Option<PathBuf>, String>> + 'static {
+    let rx = cx.prompt_for_new_path(directory, Some(suggested_name));
+    async move {
+        match rx.await {
+            Ok(Ok(path)) => Ok(path),
+            Ok(Err(err)) => {
+                log::warn!("[dialog] save path prompt failed: {err}");
+                Err(format!("无法打开保存对话框：{err}"))
+            }
+            Err(_) => Ok(None),
+        }
+    }
 }
 
-#[cfg(windows)]
-fn pick_files() -> Option<Vec<PathBuf>> {
-    rfd::FileDialog::new().pick_files()
-}
-
-#[cfg(not(windows))]
-fn pick_files() -> Option<Vec<PathBuf>> {
-    log::warn!("[dialog] file picker requires Windows");
-    None
+fn unwrap_prompt<T>(this: &mut MainWindow, res: Result<Option<T>, String>) -> Option<T> {
+    match res {
+        Ok(value) => value,
+        Err(message) => {
+            this.show_toast(message.into());
+            None
+        }
+    }
 }
 
 fn solid_card(t: crate::theme::Theme) -> gpui::Rgba {
@@ -307,7 +297,7 @@ impl MainWindow {
                         this.playlist_menu = None;
                         match action_id {
                             "plm-rename" => this.open_rename_playlist(id, window, cx),
-                            "plm-export" => this.export_playlist_m3u(id),
+                            "plm-export" => this.export_playlist_m3u(id, cx),
                             "plm-up" => {
                                 let mut order = this.playlist_order();
                                 if pos > 0 {
@@ -472,7 +462,16 @@ impl MainWindow {
         )
     }
 
-    pub(super) fn export_playlist_m3u(&self, playlist_id: i64) {
+    fn dialog_start_dir(&self) -> PathBuf {
+        self.core
+            .as_ref()
+            .map(|core| core.app_data().clone())
+            .filter(|path| !path.as_os_str().is_empty())
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."))
+    }
+
+    pub(super) fn export_playlist_m3u(&mut self, playlist_id: i64, cx: &mut Context<Self>) {
         let name = self
             .data
             .playlists
@@ -480,25 +479,118 @@ impl MainWindow {
             .find(|p| p.id == playlist_id)
             .map(|p| p.name.to_string())
             .unwrap_or_else(|| format!("playlist-{playlist_id}"));
-        let Some(path) = pick_m3u_export(&format!("{name}.m3u")) else {
-            return;
-        };
-        if let Some(core) = &self.core {
-            core.playlist_export_m3u(playlist_id, path.to_string_lossy().to_string());
-        }
+        let dir = self.dialog_start_dir();
+        let picked = prompt_save_path(cx, &dir, &format!("{name}.m3u"));
+        cx.spawn(async move |this, cx| {
+            let res = picked.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(path) = unwrap_prompt(this, res) {
+                    if let Some(core) = &this.core {
+                        core.playlist_export_m3u(playlist_id, path.to_string_lossy().to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    pub(super) fn import_playlist_m3u(&self) {
-        let Some(path) = pick_m3u_import() else {
-            return;
-        };
-        let name = path
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(|| "导入歌单".into());
+    pub(super) fn import_playlist_m3u(&mut self, cx: &mut Context<Self>) {
+        let picked = prompt_paths(cx, true, false, false);
+        cx.spawn(async move |this, cx| {
+            let res = picked.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(path) = unwrap_prompt(this, res).and_then(|paths| paths.into_iter().next()) {
+                    let name = path
+                        .file_stem()
+                        .map(|s| s.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "导入歌单".into());
+                    if let Some(core) = &this.core {
+                        core.playlist_import_m3u(name, path.to_string_lossy().to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn pick_library_folder(&mut self, cx: &mut Context<Self>) {
+        let picked = prompt_paths(cx, false, true, false);
+        cx.spawn(async move |this, cx| {
+            let res = picked.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(dir) = unwrap_prompt(this, res).and_then(|paths| paths.into_iter().next()) {
+                    this.add_library_folder(dir, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn add_library_folder(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
         if let Some(core) = &self.core {
-            core.playlist_import_m3u(name, path.to_string_lossy().to_string());
+            // Path validation, canonicalization and SQLite writes run off UI thread;
+            // FolderAdded signal reports the outcome and starts scan state.
+            core.add_folder_async(dir.to_string_lossy().into_owned());
         }
+        cx.notify();
+    }
+
+    pub(super) fn import_library_paths(&mut self, cx: &mut Context<Self>) {
+        // Windows and XDG portals do not support mixed file+folder selection;
+        // multi-file selection pairs with the dedicated "添加文件夹" button.
+        let picked = prompt_paths(cx, true, false, true);
+        cx.spawn(async move |this, cx| {
+            let res = picked.await;
+            let _ = this.update(cx, |this, cx| {
+                let paths: Vec<String> = unwrap_prompt(this, res)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect();
+                if !paths.is_empty() {
+                    if let Some(core) = &this.core {
+                        core.library_drop_paths(paths);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn choose_download_dir(&mut self, cx: &mut Context<Self>) {
+        let picked = prompt_paths(cx, false, true, false);
+        cx.spawn(async move |this, cx| {
+            let res = picked.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(dir) = unwrap_prompt(this, res).and_then(|paths| paths.into_iter().next()) {
+                    if let Some(core) = &this.core {
+                        core.save_dir_set(dir.to_string_lossy().to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn choose_cache_dir(&mut self, cx: &mut Context<Self>) {
+        let picked = prompt_paths(cx, false, true, false);
+        cx.spawn(async move |this, cx| {
+            let res = picked.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(dir) = unwrap_prompt(this, res).and_then(|paths| paths.into_iter().next()) {
+                    if let Some(core) = &this.core {
+                        core.cache_dir_set(Some(dir.to_string_lossy().to_string()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Toolbar displayed on the playlist detail page.
@@ -536,8 +628,8 @@ impl MainWindow {
             )
             .child(
                 ui::button("pl-tools-export", "导出 M3U", t, ui::ButtonKind::Ghost).on_click(
-                    cx.listener(move |this, _, _, _| {
-                        this.export_playlist_m3u(id);
+                    cx.listener(move |this, _, _, cx| {
+                        this.export_playlist_m3u(id, cx);
                     }),
                 ),
             )
@@ -665,22 +757,31 @@ impl MainWindow {
         cx.notify();
     }
 
-    pub(super) fn export_current_lyrics(&mut self) {
+    pub(super) fn export_current_lyrics(&mut self, cx: &mut Context<Self>) {
         let Some(track) = self.current_track() else {
             self.show_toast("当前没有曲目".into());
             return;
         };
-        let Some(payload) = &self.lyrics else {
+        let Some(payload) = self.lyrics.clone() else {
             self.show_toast("当前曲目暂无歌词".into());
             return;
         };
         let name = format!("{}.lrc", track.title);
-        let Some(_path) = pick_lrc_export(&name) else {
-            return;
-        };
-        if let Some(core) = &self.core {
-            core.lyric_export(track.id, "lrc".into(), payload.clone());
-        }
+        let dir = self.dialog_start_dir();
+        let picked = prompt_save_path(cx, &dir, &name);
+        cx.spawn(async move |this, cx| {
+            let res = picked.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(path) = unwrap_prompt(this, res) {
+                    if let Some(core) = &this.core {
+                        // Write to the exact path selected in the save prompt.
+                        core.lyric_export(path, payload);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn render_lyric_match_modal(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
@@ -878,7 +979,7 @@ impl MainWindow {
         ).child(
             ui::button("lyric-export", "导出 LRC", t, ui::ButtonKind::Ghost).on_click(
                 cx.listener(|this, _, _, cx| {
-                    this.export_current_lyrics();
+                    this.export_current_lyrics(cx);
                     cx.notify();
                 }),
             ),
@@ -915,13 +1016,8 @@ impl MainWindow {
             )
             .child(
                 ui::button("dl-set-dir", "选择下载目录", t, ui::ButtonKind::Ghost).on_click(
-                    cx.listener(|this, _, _, _| {
-                        let start = this.save_dir.clone();
-                        if let Some(dir) = pick_folder("选择下载目录", &start) {
-                            if let Some(core) = &this.core {
-                                core.save_dir_set(dir.to_string_lossy().to_string());
-                            }
-                        }
+                    cx.listener(|this, _, _, cx| {
+                        this.choose_download_dir(cx);
                     }),
                 ),
             )
@@ -1130,33 +1226,21 @@ impl MainWindow {
                                 .py(px(4.0))
             .child(
                 ui::button("lib-add-folder", "添加文件夹", t, ui::ButtonKind::Ghost).on_click(
-                    cx.listener(|this, _, _, _| {
-                        if let Some(dir) = pick_folder("选择音乐文件夹", "") {
-                            if let Some(core) = &this.core {
-                                let _ = core.add_folder(&dir.to_string_lossy());
-                            }
-                        }
+                    cx.listener(|this, _, _, cx| {
+                        this.pick_library_folder(cx);
                     }),
                 ),
             )
             .child(
                 ui::button("lib-drop-paths", "导入文件或文件夹", t, ui::ButtonKind::Ghost)
-                    .on_click(cx.listener(|this, _, _, _| {
-                        if let Some(paths) = pick_files() {
-                            let paths: Vec<String> = paths
-                                .iter()
-                                .map(|p| p.to_string_lossy().to_string())
-                                .collect();
-                            if let Some(core) = &this.core {
-                                core.library_drop_paths(paths);
-                            }
-                        }
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.import_library_paths(cx);
                     })),
             )
             .child(
                 ui::button("lib-import-m3u", "导入 M3U 歌单", t, ui::ButtonKind::Ghost).on_click(
-                    cx.listener(|this, _, _, _| {
-                        this.import_playlist_m3u();
+                    cx.listener(|this, _, _, cx| {
+                        this.import_playlist_m3u(cx);
                     }),
                 ),
             )
@@ -1363,12 +1447,8 @@ impl MainWindow {
                 )
                 .child(
                     ui::button("cache-pick-dir", "修改缓存目录", t, ui::ButtonKind::Ghost)
-                        .on_click(cx.listener(|this, _, _, _| {
-                            if let Some(dir) = pick_folder("选择缓存目录", "") {
-                                if let Some(core) = &this.core {
-                                    core.cache_dir_set(Some(dir.to_string_lossy().to_string()));
-                                }
-                            }
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.choose_cache_dir(cx);
                         })),
                 )
                 .child(

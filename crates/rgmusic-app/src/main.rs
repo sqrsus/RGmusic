@@ -3,6 +3,7 @@
 #![windows_subsystem = "windows"]
 
 mod actions;
+mod async_persist;
 mod assets;
 mod bounded_image_cache;
 mod core_service;

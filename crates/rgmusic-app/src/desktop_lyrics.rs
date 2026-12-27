@@ -75,6 +75,12 @@ fn save_geometry(geometry: LyricsGeometry) {
     }
 }
 
+fn save_geometry_debounced(geometry: LyricsGeometry) {
+    crate::async_persist::submit("lyrics_geometry", Duration::from_millis(300), move || {
+        save_geometry(geometry);
+    });
+}
+
 /// All lyric text fields in one mutex so the writer and 100ms poll take a
 /// single lock and can diff every field without temporary String clones.
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -255,7 +261,12 @@ impl DesktopLyricsView {
         #[cfg(windows)]
         {
             if hwnd != 0 {
-                rgmusic_platform::win::configure_lyrics_window(hwnd, shared.locked());
+                // Defer SetWindowLongW/SetWindowPos until GPUI's App borrow is released.
+                let locked = shared.locked();
+                cx.spawn(async move |_this, _cx| {
+                    rgmusic_platform::win::configure_lyrics_window(hwnd, locked);
+                })
+                .detach();
             }
         }
         shared.set_hwnd(hwnd);
@@ -322,7 +333,7 @@ impl DesktopLyricsView {
         };
         let bounds_sub = cx.observe_window_bounds(window, |_this, window, _cx| {
             let bounds = window.bounds();
-            save_geometry(LyricsGeometry {
+            save_geometry_debounced(LyricsGeometry {
                 x: bounds.origin.x.as_f32(),
                 y: bounds.origin.y.as_f32(),
                 width: bounds.size.width.as_f32(),
@@ -397,7 +408,12 @@ impl Render for DesktopLyricsView {
                         this.shared.set_locked(true);
                         this.shared.sync_x11_overlay();
                         #[cfg(windows)]
-                        rgmusic_platform::win::configure_lyrics_window(hwnd, true);
+                        if hwnd != 0 {
+                            cx.spawn(async move |_this, _cx| {
+                                rgmusic_platform::win::configure_lyrics_window(hwnd, true);
+                            })
+                            .detach();
+                        }
                         this.locked = true;
                         cx.notify();
                     }))
@@ -410,8 +426,6 @@ impl Render for DesktopLyricsView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         log::info!("[dlyrics] close button clicked");
                         this.shared.set_visible(false);
-                        #[cfg(windows)]
-                        rgmusic_platform::win::show_window(hwnd, false);
                         #[cfg(target_os = "linux")]
                         this.shared.sync_x11_overlay();
                         this.shared.reset_handle();

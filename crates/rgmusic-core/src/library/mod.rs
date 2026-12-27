@@ -9,7 +9,7 @@ use std::path::Path;
 #[allow(unused_imports)]
 pub use crate::fs_util::norm_path;
 #[allow(unused_imports)]
-pub use covers::{gc_orphan_covers, migrate_cover_thumbs};
+pub use covers::gc_orphan_covers;
 #[allow(unused_imports)]
 pub use metadata::{parse_track, probe_replay_gain};
 #[allow(unused_imports)]

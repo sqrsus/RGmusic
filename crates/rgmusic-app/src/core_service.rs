@@ -91,6 +91,21 @@ pub enum CoreSignal {
         error: Option<String>,
     },
     LibraryReloaded,
+    LibraryLoaded {
+        tracks: Vec<TrackMeta>,
+        playlists: Vec<(i64, String, usize, Vec<i64>)>,
+    },
+    FolderAdded(Result<bool, String>),
+    PlaylistCreated {
+        name: String,
+        result: Result<i64, String>,
+    },
+    LocalPlayResult {
+        req: u64,
+        resume_pos: Option<u64>,
+        error: Option<String>,
+    },
+    SleepDeadline(Option<u64>),
     TagUpdated(TrackMeta),
     Lyrics {
         track_id: i64,
@@ -129,7 +144,7 @@ pub enum CoreSignal {
     },
     OnlineQr {
         key: String,
-        image: String,
+        image_path: Option<std::path::PathBuf>,
     },
     OnlineQrStatus {
         status: String,
@@ -199,7 +214,41 @@ pub struct CoreService {
     signal_rx: Receiver<CoreSignal>,
     request_id: AtomicU64,
     lyrics_seq: Arc<AtomicU64>,
+    library_load_gate: Arc<Mutex<(bool, bool)>>, // (inflight, dirty)
     app_data: PathBuf,
+}
+
+static QR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn write_qr_png(data_url: &str) -> Option<std::path::PathBuf> {
+    use base64::Engine;
+    let raw = data_url
+        .strip_prefix("data:image/png;base64,")
+        .unwrap_or(data_url);
+    let bytes = base64::engine::general_purpose::STANDARD.decode(raw).ok()?;
+    let seq = QR_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "rgmusic-qr-{}-{seq}.png",
+        std::process::id()
+    ));
+    std::fs::write(&path, bytes).ok()?;
+    Some(path)
+}
+
+fn add_folder_blocking(core: &Arc<AppCore>, path: &str) -> Result<bool, String> {
+    let p = PathBuf::from(path);
+    if !p.is_dir() {
+        return Err("不是有效的文件夹".into());
+    }
+    let norm = rgmusic_core::library::norm_path(&p);
+    let added = {
+        let conn = core.db.lock();
+        db::add_folder(&conn, &norm).map(|(_, added)| added)?
+    };
+    if added {
+        rgmusic_core::library::spawn_scan(core);
+    }
+    Ok(added)
 }
 
 fn cover_url(cover: &str) -> Option<String> {
@@ -316,9 +365,6 @@ impl CoreService {
             .and_then(|v| v.parse().ok())
             .unwrap_or(2 * 1024 * 1024 * 1024);
         let output_device = db::get_setting(&conn, "output_device").filter(|s| !s.is_empty());
-        // Migrate legacy plaintext credentials into the OS keyring before any
-        // platform login state is read. No-op when the settings table has none.
-        rgmusic_core::credentials::migrate_legacy(&conn);
 
         let events = EventBus::new();
         let (smtc_tx, smtc_rx) = std::sync::mpsc::channel::<SmtcMsg>();
@@ -369,6 +415,7 @@ impl CoreService {
             signal_rx,
             request_id: AtomicU64::new(1),
             lyrics_seq: Arc::new(AtomicU64::new(0)),
+            library_load_gate: Arc::new(Mutex::new((false, false))),
             app_data,
         }))
     }
@@ -379,8 +426,11 @@ impl CoreService {
 
     /// Release unused SQLite page-cache pages back to the OS (best effort, non-fatal).
     pub fn shrink_sqlite_cache(&self) {
-        let conn = self.core.db.lock();
-        let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        let core = self.core.clone();
+        spawn_task(move || {
+            let conn = core.db.lock();
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        });
     }
 
     pub fn signals(&self) -> Receiver<CoreSignal> {
@@ -410,51 +460,88 @@ impl CoreService {
         result
     }
 
-    pub fn list_tracks(&self) -> Vec<TrackMeta> {
-        let conn = self.core.db.lock();
-        db::list_tracks(&conn)
-    }
-
-    /// `(id, name, entry_count, local_track_ids)` for the sidebar.
-    pub fn list_playlists(&self) -> Vec<(i64, String, usize, Vec<i64>)> {
-        let conn = self.core.db.lock();
-        db::list_playlists(&conn)
-            .into_iter()
-            .map(|p| {
-                let entries = db::get_playlist_entries_meta(&conn, p.id);
-                let ids: Vec<i64> = entries
-                    .iter()
-                    .filter(|e| e.kind == "local")
-                    .filter_map(|e| e.track_id)
-                    .collect();
-                (p.id, p.name, p.entry_count.max(ids.len()), ids)
-            })
-            .collect()
-    }
-
-    pub fn create_playlist(&self, name: &str) -> Result<i64, String> {
-        let name = name.trim();
+    pub fn create_playlist_async(&self, name: &str) {
+        let name = name.trim().to_string();
         if name.is_empty() {
-            return Err("歌单名称不能为空".into());
+            let _ = self
+                .signal_tx
+                .try_send(CoreSignal::PlaylistCreated { name, result: Err("歌单名称不能为空".into()) });
+            return;
         }
-        let conn = self.core.db.lock();
-        db::create_playlist(&conn, name)
+        let core = self.core.clone();
+        let tx = self.signal_tx.clone();
+        spawn_task(move || {
+            let result = {
+                let conn = core.db.lock();
+                db::create_playlist(&conn, &name)
+            };
+            let _ = tx.send_blocking(CoreSignal::PlaylistCreated { name, result });
+        });
+    }
+
+    /// Reload tracks and playlists on the task pool, coalescing concurrent reload
+    /// requests into at most one in-flight pass plus one follow-up pass.
+    pub fn reload_library_async(&self) {
+        {
+            let mut gate = self.library_load_gate.lock();
+            if gate.0 {
+                gate.1 = true;
+                return;
+            }
+            gate.0 = true;
+        }
+        let core = self.core.clone();
+        let tx = self.signal_tx.clone();
+        let gate = self.library_load_gate.clone();
+        spawn_task(move || loop {
+            let tracks = {
+                let conn = core.db.lock();
+                db::list_tracks(&conn)
+            };
+            let playlists = {
+                let conn = core.db.lock();
+                db::list_playlists(&conn)
+                    .into_iter()
+                    .map(|p| {
+                        let entries = db::get_playlist_entries_meta(&conn, p.id);
+                        let ids: Vec<i64> = entries
+                            .iter()
+                            .filter(|e| e.kind == "local")
+                            .filter_map(|e| e.track_id)
+                            .collect();
+                        (p.id, p.name, p.entry_count.max(ids.len()), ids)
+                    })
+                    .collect()
+            };
+            if tx
+                .send_blocking(CoreSignal::LibraryLoaded { tracks, playlists })
+                .is_err()
+            {
+                gate.lock().0 = false;
+                break;
+            }
+            let mut state = gate.lock();
+            if state.1 {
+                state.1 = false;
+                drop(state);
+                continue;
+            }
+            state.0 = false;
+            break;
+        });
     }
 
     pub fn add_folder(&self, path: &str) -> Result<bool, String> {
-        let p = PathBuf::from(path);
-        if !p.is_dir() {
-            return Err("不是有效的文件夹".into());
-        }
-        let norm = rgmusic_core::library::norm_path(&p);
-        let added = {
-            let conn = self.core.db.lock();
-            db::add_folder(&conn, &norm).map(|(_, added)| added)?
-        };
-        if added {
-            rgmusic_core::library::spawn_scan(&self.core);
-        }
-        Ok(added)
+        add_folder_blocking(&self.core, path)
+    }
+
+    pub fn add_folder_async(&self, path: String) {
+        let core = self.core.clone();
+        let tx = self.signal_tx.clone();
+        spawn_task(move || {
+            let result = add_folder_blocking(&core, &path);
+            let _ = tx.send_blocking(CoreSignal::FolderAdded(result));
+        });
     }
 
     pub fn rescan(&self) {
@@ -473,43 +560,62 @@ impl CoreService {
         self.request_id.fetch_add(1, Ordering::Relaxed)
     }
 
-    pub fn play_track(&self, id: i64) -> Result<(), String> {
+    /// Play a local track without blocking the UI thread on `transition_mu`,
+    /// device open, tag probing or SQLite. Returns the monotonic request id.
+    pub fn play_track_async(&self, id: i64, resume_pos: Option<u64>) -> u64 {
         let req = self.next_request();
-        self.core.engine.begin_request(req)?;
-        let meta = {
-            let conn = self.core.db.lock();
-            match db::get_track(&conn, id) {
-                Some(meta) => meta,
-                None => {
-                    let _ = self.core.engine.finish_request(req);
-                    return Err("曲目不存在".into());
+        let core = self.core.clone();
+        let tx = self.signal_tx.clone();
+        spawn_task(move || {
+            let result = (|| -> Result<(), String> {
+                core.engine.begin_request(req)?;
+                let meta = {
+                    let conn = core.db.lock();
+                    match db::get_track(&conn, id) {
+                        Some(meta) => meta,
+                        None => {
+                            let _ = core.engine.finish_request(req);
+                            return Err("曲目不存在".into());
+                        }
+                    }
+                };
+                core.engine.play_requested(req, track_info(meta)).map_err(|e| {
+                    let _ = core.engine.finish_request(req);
+                    e
+                })?;
+                if let Some(pos) = resume_pos.filter(|p| *p > 0) {
+                    let ticket = core.engine.reserve_seek();
+                    let _ = core.engine.seek(pos, ticket);
                 }
-            }
-        };
-        let result = self
-            .core
-            .engine
-            .play_requested(req, track_info(meta))
-            .map_err(|e| {
-                let _ = self.core.engine.finish_request(req);
-                e
+                {
+                    let conn = core.db.lock();
+                    db::record_play(&conn, id);
+                }
+                core.bump_recent_rev();
+                Ok(())
+            })();
+            let error = result.err();
+            let _ = tx.send_blocking(CoreSignal::LocalPlayResult {
+                req,
+                resume_pos,
+                error,
             });
-        if result.is_ok() {
-            let conn = self.core.db.lock();
-            db::record_play(&conn, id);
-            self.core.bump_recent_rev();
-        }
-        result
+        });
+        req
     }
 
     pub fn pause(&self) {
         self.core.engine.pause();
     }
+    /// `resume` may call `play_file` when the sink drained and `stop` waits on
+    /// `transition_mu`, so both are dispatched to background workers.
     pub fn resume(&self) {
-        self.core.engine.resume();
+        let engine = self.core.engine.clone();
+        spawn_task(move || engine.resume());
     }
     pub fn stop(&self) {
-        self.core.engine.stop();
+        let engine = self.core.engine.clone();
+        spawn_task(move || engine.stop());
     }
     pub fn is_active(&self) -> bool {
         self.core.engine.is_active()
@@ -526,18 +632,22 @@ impl CoreService {
     /// 预载自然播完后的下一首本地曲目（repeat_one 或播放到队列末尾时不预载）。
     pub fn set_preload_track(&self, track_id: Option<i64>, queue_index: Option<usize>) {
         let engine = self.core.engine.clone();
+        let core = self.core.clone();
         let seq = engine.play_seq_value();
-        let info = track_id
-            .and_then(|id| {
-                let conn = self.core.db.lock();
-                db::get_track(&conn, id).map(track_info)
-            })
-            .map(|mut t| {
-                t.preload_index = queue_index;
-                t
-            });
         let revision = self.request_id.fetch_add(1, Ordering::Relaxed);
-        engine.set_preload(revision, seq, info);
+        spawn_task(move || {
+            let info = track_id
+                .and_then(|id| {
+                    let conn = core.db.lock();
+                    db::get_track(&conn, id).map(track_info)
+                })
+                .map(|mut t| {
+                    t.preload_index = queue_index;
+                    t
+                });
+            // Monotonic `revision` in engine.set_preload discards out-of-order workers.
+            engine.set_preload(revision, seq, info);
+        });
     }
     pub fn snapshot(&self) -> Option<rgmusic_core::engine::PlayStateSnapshot> {
         self.core.engine.snapshot()
@@ -559,9 +669,19 @@ impl CoreService {
     pub fn set_fx_enabled(&self, enabled: bool) {
         self.core.engine.fx.set_enabled(enabled);
     }
-    pub fn seek(&self, ms: u64) -> Result<(), String> {
+    pub fn seek_async(&self, ms: u64) {
+        // Reserve on the UI thread so a later seek always invalidates an older
+        // in-flight seek that is still rebuilding its stream.
         let ticket = self.core.engine.reserve_seek();
-        self.core.engine.seek(ms, ticket)
+        let engine = self.core.engine.clone();
+        let tx = self.signal_tx.clone();
+        spawn_task(move || {
+            if let Err(e) = engine.seek(ms, ticket) {
+                if e != rgmusic_core::engine::SUPERSEDED {
+                    let _ = tx.send_blocking(CoreSignal::Error(format!("跳转失败：{e}")));
+                }
+            }
+        });
     }
     /// 请求在线搜索（page 为 1 起始页码，单页 30 条），返回请求序号供 UI 丢弃乱序旧响应。
     pub fn online_search(&self, source: OnlineSource, keyword: String, page: i64) -> u64 {
@@ -1094,7 +1214,10 @@ impl CoreService {
             });
             match result {
                 Ok((key, image)) => {
-                    let _ = tx.send_blocking(CoreSignal::OnlineQr { key, image });
+                    // Base64 decode and PNG temp write run on this worker thread,
+                    // never inside the UI signal-draining loop.
+                    let image_path = write_qr_png(&image);
+                    let _ = tx.send_blocking(CoreSignal::OnlineQr { key, image_path });
                 }
                 Err(error) => {
                     let _ = tx.send_blocking(CoreSignal::Error(error));
@@ -1370,9 +1493,12 @@ impl CoreService {
 
     pub fn set_eq(&self, gains: [f32; 10], enabled: bool) {
         self.core.engine.eq.set(gains, enabled);
-        let conn = self.core.db.lock();
-        db::set_setting(&conn, "eq_gains", &serde_json::to_string(&gains).unwrap());
-        db::set_setting(&conn, "eq_enabled", if enabled { "true" } else { "false" });
+        let core = self.core.clone();
+        crate::async_persist::submit("db:eq", std::time::Duration::from_millis(200), move || {
+            let conn = core.db.lock();
+            db::set_setting(&conn, "eq_gains", &serde_json::to_string(&gains).unwrap());
+            db::set_setting(&conn, "eq_enabled", if enabled { "true" } else { "false" });
+        });
     }
 
     pub fn set_volume(&self, v: f32) {
@@ -1381,37 +1507,45 @@ impl CoreService {
         }
         let v = v.clamp(0.0, 1.0);
         self.core.engine.set_volume(v);
-        let conn = self.core.db.lock();
-        db::set_setting(&conn, "volume", &format!("{v}"));
+        let core = self.core.clone();
+        crate::async_persist::submit("db:volume", std::time::Duration::from_millis(200), move || {
+            let conn = core.db.lock();
+            db::set_setting(&conn, "volume", &format!("{v}"));
+        });
     }
     pub fn set_volume_live(&self, v: f32) {
         if v.is_finite() {
             self.core.engine.set_volume(v.clamp(0.0, 1.0));
         }
     }
-    pub fn set_speed(&self, v: f32) -> Result<(), String> {
+    pub fn set_speed(&self, v: f32) {
         if !v.is_finite() {
-            return Ok(());
+            return;
         }
         let v = v.clamp(0.5, 2.0);
         self.core.engine.set_speed(v);
-        let conn = self.core.db.lock();
-        db::set_setting(&conn, "speed", &format!("{v}"));
-        Ok(())
+        let core = self.core.clone();
+        crate::async_persist::submit("db:speed", std::time::Duration::from_millis(200), move || {
+            let conn = core.db.lock();
+            db::set_setting(&conn, "speed", &format!("{v}"));
+        });
     }
     pub fn like_track(&self, id: i64, liked: bool) {
-        let conn = self.core.db.lock();
-        db::like_track(&conn, id, liked);
+        self.like_tracks(&[id], liked);
     }
 
     pub fn like_tracks(&self, ids: &[i64], liked: bool) {
         if ids.is_empty() {
             return;
         }
-        let conn = self.core.db.lock();
-        for id in ids {
-            db::like_track(&conn, *id, liked);
-        }
+        let core = self.core.clone();
+        let ids = ids.to_vec();
+        spawn_task(move || {
+            let conn = core.db.lock();
+            for id in ids {
+                db::like_track(&conn, id, liked);
+            }
+        });
     }
 
     pub fn delete_tracks_async(&self, ids: Vec<i64>) {

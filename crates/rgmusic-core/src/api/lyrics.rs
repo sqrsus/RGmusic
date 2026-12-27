@@ -512,6 +512,28 @@ pub async fn clear_local_lyric_match(
     db::delete_lyrics_cache(&conn, "local_auto", &tid);
     Ok(())
 }
+/// Write `payload` as LRC to the exact file path chosen by the user.
+pub async fn export_lyric_to_file(
+    dest: std::path::PathBuf,
+    payload: LyricsPayload,
+) -> Result<String, String> {
+    if payload.lines.is_empty() {
+        return Err("当前没有可导出的歌词".into());
+    }
+    if let Some(parent) = dest.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败: {e}"))?;
+        }
+    }
+    let lrc_text = payload_to_lrc(&payload);
+    let dest_out = dest.clone();
+    crate::api::blocking(move || {
+        std::fs::write(&dest, lrc_text.as_bytes()).map_err(|e| format!("写入 LRC 失败: {e}"))
+    })
+    .await?;
+    Ok(dest_out.to_string_lossy().into_owned())
+}
+
 pub async fn export_local_lyric(
     core: &std::sync::Arc<AppCore>,
     track_id: i64,
