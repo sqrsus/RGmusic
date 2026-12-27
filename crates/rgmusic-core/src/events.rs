@@ -6,6 +6,7 @@
 //! entities can poll it per animation frame instead of receiving a storm of
 //! events.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -60,6 +61,35 @@ pub enum CoreEvent {
 }
 
 impl CoreEvent {
+    /// Static topic key for known variants; `None` only for dynamic `Raw` topics.
+    /// Used to avoid String allocation when updating the latest-snapshot map.
+    pub fn latest_topic(&self) -> Option<&'static str> {
+        Some(match self {
+            CoreEvent::PlayerState(_) => "player://state",
+            CoreEvent::PlayerStop(_) => "player://stop",
+            CoreEvent::PlayerTrackEnded(_) => "player://track-ended",
+            CoreEvent::PlayerError(_) => "player://error",
+            CoreEvent::ScanProgress { .. } => "scan://progress",
+            CoreEvent::LibraryChanged { .. } => "library://changed",
+            CoreEvent::DownloadProgress(_) => "download://progress",
+            CoreEvent::FxSpectrum { .. } => "fx://spectrum",
+            CoreEvent::QualityFallback(_) => "player://quality-fallback",
+            CoreEvent::RecognizeTick { .. } => "recognize://tick",
+            CoreEvent::QqSessionExpired => "qq://session-expired",
+            CoreEvent::UpdateAvailable(_) => "update://available",
+            CoreEvent::UpdateProgress(_) => "update://progress",
+            CoreEvent::UpdateDownloadProgress(_) => "update://download-progress",
+            CoreEvent::DlyricsState { .. } => "dlyrics://state",
+            CoreEvent::DlyricsOpened(_) => "dlyrics://opened",
+            CoreEvent::DlyricsClosed(_) => "dlyrics://closed",
+            CoreEvent::DlyricsLock(_) => "dlyrics://lock",
+            CoreEvent::MediaControl(_) => "media://control",
+            CoreEvent::LanguageChanged(_) => "app://language-changed",
+            CoreEvent::TrayChanged => "tray://changed",
+            CoreEvent::Raw { .. } => return None,
+        })
+    }
+
     pub fn topic(&self) -> &str {
         match self {
             CoreEvent::PlayerState(_) => "player://state",
@@ -162,7 +192,9 @@ impl CoreEvent {
 #[derive(Default)]
 pub struct EventBus {
     subscribers: Mutex<Vec<Sender<Arc<CoreEvent>>>>,
-    latest: Mutex<HashMap<String, Value>>,
+    /// Borrowed static topic name for known events; only dynamic `Raw` topics
+    /// allocate, avoiding a `String` allocation on every high-frequency emit.
+    latest: Mutex<HashMap<Cow<'static, str>, Value>>,
 }
 
 impl EventBus {
@@ -181,9 +213,11 @@ impl EventBus {
 
     pub fn emit(&self, event: CoreEvent) {
         let event = Arc::new(event);
-        self.latest
-            .lock()
-            .insert(event.topic().to_string(), event.payload());
+        let topic = match event.latest_topic() {
+            Some(static_topic) => Cow::Borrowed(static_topic),
+            None => Cow::Owned(event.topic().to_string()),
+        };
+        self.latest.lock().insert(topic, event.payload());
         let mut subs = self.subscribers.lock();
         subs.retain(|tx| match tx.try_send(event.clone()) {
             Ok(()) => true,
@@ -208,11 +242,19 @@ impl EventBus {
         self.latest.lock().get(topic).cloned()
     }
 
+    /// Read a latest snapshot through a closure without cloning the JSON tree.
+    /// Useful for high-frequency float arrays (e.g. `fx://spectrum`): only the
+    /// requested projection is allocated.
+    pub fn latest_with<R>(&self, topic: &str, f: impl FnOnce(&Value) -> R) -> Option<R> {
+        let guard = self.latest.lock();
+        guard.get(topic).map(f)
+    }
+
     /// Update a latest-value snapshot without fanning it out to subscribers.
     /// Used for high-frequency visual data (e.g. `fx://spectrum` at ~30Hz)
     /// where the UI polls `latest()` instead of processing one event per frame.
-    pub fn publish_latest(&self, topic: &str, payload: Value) {
-        self.latest.lock().insert(topic.to_string(), payload);
+    pub fn publish_latest(&self, topic: &'static str, payload: Value) {
+        self.latest.lock().insert(Cow::Borrowed(topic), payload);
     }
 }
 
@@ -249,6 +291,10 @@ mod tests {
         bus.publish_latest("fx://spectrum", json!({ "bands": [0.5] }));
         assert!(rx.try_recv().is_err());
         assert_eq!(bus.latest("fx://spectrum").unwrap()["bands"][0], 0.5);
+        assert_eq!(
+            bus.latest_with("fx://spectrum", |v| v["bands"][0].as_f64().unwrap()),
+            Some(0.5)
+        );
     }
 
     #[test]

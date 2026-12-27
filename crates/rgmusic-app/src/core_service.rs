@@ -329,7 +329,10 @@ impl CoreService {
         );
         rgmusic_core::library::spawn_folder_watcher(core.clone());
         let event_rx = events.subscribe();
-        let (signal_tx, signal_rx) = async_channel::unbounded();
+        // Bounded with backpressure (all producers use send_blocking): a stalled
+        // or suspended UI can no longer accumulate unbounded Vec<OnlineTrack>
+        // payloads in an unbounded queue.
+        let (signal_tx, signal_rx) = async_channel::bounded(256);
         Ok(Arc::new(Self {
             core,
             events: Mutex::new(Some(event_rx)),
@@ -511,16 +514,18 @@ impl CoreService {
         self.core.engine.snapshot()
     }
     /// Latest FFT band snapshot for frame-based polling (no event fan-out).
+    /// Projects the JSON snapshot in place instead of cloning the whole Value.
     pub fn latest_spectrum(&self) -> Option<Vec<f32>> {
-        let value = self.core.events.latest("fx://spectrum")?;
-        let bands = value.get("bands")?.as_array()?;
-        Some(
-            bands
-                .iter()
-                .filter_map(|v| v.as_f64())
-                .map(|v| v as f32)
-                .collect(),
-        )
+        self.core.events.latest_with("fx://spectrum", |value| {
+            let bands = value.get("bands")?.as_array()?;
+            Some(
+                bands
+                    .iter()
+                    .filter_map(|v| v.as_f64())
+                    .map(|v| v as f32)
+                    .collect(),
+            )
+        })?
     }
     pub fn set_fx_enabled(&self, enabled: bool) {
         self.core.engine.fx.set_enabled(enabled);

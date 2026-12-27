@@ -18,7 +18,7 @@ mod window_state;
 
 use std::sync::Arc;
 
-use async_channel::unbounded;
+use async_channel::{bounded, unbounded};
 use gpui::prelude::*;
 use gpui::{
     point, px, size, App, Bounds, TitlebarOptions, WindowBounds, WindowOptions,
@@ -145,7 +145,7 @@ fn main() {
         };
 
     log::info!("[boot] instance ok");
-    let (tray_tx, tray_rx) = unbounded();
+    let (tray_tx, tray_rx) = bounded(256);
     let tray = if std::env::var_os("RGMUSIC_DISABLE_TRAY").is_some() {
         None
     } else {
@@ -159,7 +159,7 @@ fn main() {
     };
 
     log::info!("[boot] tray ok");
-    let (hotkey_tx, hotkey_rx) = unbounded();
+    let (hotkey_tx, hotkey_rx) = bounded(256);
     let defaults = rgmusic_core::host::default_bindings();
     let binding_refs: Vec<(&str, &str)> = defaults
         .iter()
@@ -174,7 +174,7 @@ fn main() {
     };
 
     log::info!("[boot] hotkeys ok");
-    let (media_tx_action, media_rx) = unbounded();
+    let (media_tx_action, media_rx) = bounded(256);
     let (hwnd_tx, hwnd_rx) = unbounded();
     let media_tx = media::spawn(media_tx_action, hwnd_rx);
 

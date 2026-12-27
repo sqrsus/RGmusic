@@ -704,6 +704,11 @@ impl PlayerController {
                 .iter()
                 .any(|k| lower.contains(k));
         if permanent {
+            // Bound the session-level permanent-failure map so long listening
+            // sessions cannot grow it indefinitely across many bad tracks.
+            if self.unavailable.len() >= 256 {
+                self.unavailable.clear();
+            }
             self.unavailable.insert(item.key(), msg.to_string());
         }
         self.fail_streak += 1;
@@ -725,6 +730,12 @@ impl PlayerController {
     /// ids the backend actually removed (partial failures stay in the queue).
     pub fn sync_after_delete(&mut self, deleted: &[i64]) {
         let set: std::collections::HashSet<i64> = deleted.iter().copied().collect();
+        // Drop stale failure entries for tracks that no longer exist.
+        self.unavailable.retain(|key, _| {
+            key.strip_prefix("track:")
+                .and_then(|id| id.parse::<i64>().ok())
+                .map_or(true, |id| !set.contains(&id))
+        });
         let mut remap: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
         let mut queue = Vec::new();
         for (i, q) in self.queue.iter().enumerate() {

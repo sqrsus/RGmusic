@@ -344,9 +344,14 @@ pub struct MainWindow {
     textures: Arc<TextureCache>,
     cover_cache: Entity<BoundedImageCache>,
     data_rev: u64,
-    filter_cache: std::cell::RefCell<Option<((Nav, String, SortMode, u64), std::rc::Rc<Vec<usize>>)>>,
+    filter_cache: std::cell::RefCell<
+        Option<(Nav, String, SortMode, u64, std::rc::Rc<Vec<usize>>)>,
+    >,
     last_db_shrink: Instant,
     custom_bg_img: Option<(String, Arc<Image>)>,
+    /// Key of a custom wallpaper that failed to load: prevents `std::fs::read`
+    /// of a missing/oversized file on every render frame.
+    custom_bg_failed_key: Option<String>,
     active_bg: Option<(String, Arc<Image>)>,
     skin_opacity: u8,
     fx_enabled: bool,
@@ -750,6 +755,7 @@ impl MainWindow {
             filter_cache: std::cell::RefCell::new(None),
             last_db_shrink: Instant::now(),
             custom_bg_img: None,
+            custom_bg_failed_key: None,
             active_bg: None,
             skin_opacity: appearance.skin_opacity,
             fx_enabled: appearance.fx_enabled,
@@ -2678,19 +2684,38 @@ impl MainWindow {
                     return Some((cached_key.clone(), image.clone(), 1.0));
                 }
             }
-            if let Ok(bytes) = std::fs::read(&path) {
-                let format = match path.rsplit('.').next().map(|s| s.to_ascii_lowercase()).as_deref() {
-                    Some("png") => ImageFormat::Png,
-                    Some("jpg") | Some("jpeg") => ImageFormat::Jpeg,
-                    Some("bmp") => ImageFormat::Bmp,
-                    _ => ImageFormat::Webp,
-                };
-                let image = self.cached_image(&key, format, &bytes);
-                self.custom_bg_img = Some((key.clone(), image.clone()));
-                return Some((key, image, 1.0));
+            // Negative cache: a missing/invalid/oversized custom wallpaper must
+            // not trigger a fresh std::fs::read on every render frame.
+            if self.custom_bg_failed_key.as_deref() != Some(key.as_str()) {
+                let readable = std::fs::metadata(&path)
+                    .map(|m| m.is_file() && m.len() <= 24 * 1024 * 1024)
+                    .unwrap_or(false);
+                let bytes = if readable { std::fs::read(&path).ok() } else { None };
+                if let Some(bytes) = bytes {
+                    let format = match path.rsplit('.').next().map(|s| s.to_ascii_lowercase()).as_deref() {
+                        Some("png") => ImageFormat::Png,
+                        Some("jpg") | Some("jpeg") => ImageFormat::Jpeg,
+                        Some("bmp") => ImageFormat::Bmp,
+                        _ => ImageFormat::Webp,
+                    };
+                    let image = self.cached_image(&key, format, &bytes);
+                    if let Some((_, old)) = self.custom_bg_img.replace((key.clone(), image.clone())) {
+                        if old.id != image.id {
+                            self.textures.queue_evicted(old);
+                        }
+                    }
+                    self.custom_bg_failed_key = None;
+                    return Some((key, image, 1.0));
+                }
+                self.custom_bg_failed_key = Some(key);
+            }
+            self.custom_bg_img = None;
+        } else {
+            self.custom_bg_failed_key = None;
+            if let Some((_, old)) = self.custom_bg_img.take() {
+                self.textures.queue_evicted(old);
             }
         }
-        self.custom_bg_img = None;
         let skin = self.theme.skin?;
         let (bytes, format) = assets::skin_art(skin);
         let key = assets::skin_art_key(skin);
@@ -2997,14 +3022,27 @@ impl MainWindow {
     }
 
     fn filtered_indices(&self) -> std::rc::Rc<Vec<usize>> {
-        let key = (self.nav, self.query.clone(), self.sort, self.data_rev);
-        if let Some((cached_key, cached)) = self.filter_cache.borrow().as_ref() {
-            if cached_key == &key {
+        // Compare fields in place: called on every render, so avoid cloning
+        // `self.query` just to build a cache key.
+        if let Some((cached_nav, cached_query, cached_sort, cached_rev, cached)) =
+            self.filter_cache.borrow().as_ref()
+        {
+            if *cached_nav == self.nav
+                && cached_query == &self.query
+                && *cached_sort == self.sort
+                && *cached_rev == self.data_rev
+            {
                 return cached.clone();
             }
         }
         let computed = std::rc::Rc::new(self.compute_filtered_indices());
-        *self.filter_cache.borrow_mut() = Some((key, computed.clone()));
+        *self.filter_cache.borrow_mut() = Some((
+            self.nav,
+            self.query.clone(),
+            self.sort,
+            self.data_rev,
+            computed.clone(),
+        ));
         computed
     }
 
@@ -3170,7 +3208,23 @@ impl MainWindow {
         (sum / self.spectrum.len().min(24) as f32).clamp(0.0, 1.0)
     }
 
+    /// Release GPUI decoded textures evicted from `TextureCache` this frame.
+    /// Evicting an `Arc<Image>` alone does NOT clear `App.loading_assets`, which
+    /// would otherwise retain every decoded wallpaper for the process lifetime.
+    fn release_evicted_textures(&mut self, cx: &mut Context<Self>) {
+        let active_ids = [
+            self.active_bg.as_ref().map(|(_, img)| img.id),
+            self.custom_bg_img.as_ref().map(|(_, img)| img.id),
+        ];
+        for image in self.textures.take_evicted() {
+            if !active_ids.contains(&Some(image.id)) {
+                image.remove_asset(cx);
+            }
+        }
+    }
+
     fn render_background_art(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.release_evicted_textures(cx);
         let Some((key, image, opacity)) = self.background_image() else {
             if let Some((_, old_image)) = self.active_bg.take() {
                 ImageSource::Image(old_image).remove_asset(cx);
@@ -4985,15 +5039,18 @@ impl MainWindow {
     fn render_online_track_row(
         &self,
         index: usize,
-        track: OnlineTrack,
+        track: &OnlineTrack,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
         let key = track.key();
         let liked = self.online_liked.contains(&key);
-        let play_track = track.clone();
-        let like_track = track.clone();
-        let download_track = track.clone();
+        // One clone shared by the three click closures instead of three full
+        // deep copies of all String fields on every render frame.
+        let shared = std::rc::Rc::new(track.clone());
+        let play_track = shared.clone();
+        let like_track = shared.clone();
+        let download_track = shared;
         let source = track.source.short();
         let vip = track.vip;
         div()
@@ -5070,7 +5127,7 @@ impl MainWindow {
                     13.0,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.like_online_track(like_track.clone());
+                    this.like_online_track((*like_track).clone());
                     cx.notify();
                 })),
             )
@@ -5084,7 +5141,7 @@ impl MainWindow {
                     13.0,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.download_online_track(download_track.clone());
+                    this.download_online_track((*download_track).clone());
                     cx.notify();
                 })),
             )
@@ -5096,7 +5153,7 @@ impl MainWindow {
                     ui::ButtonKind::Primary,
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.play_online(play_track.clone());
+                    this.play_online((*play_track).clone());
                     cx.notify();
                 })),
             )
@@ -5112,7 +5169,7 @@ impl MainWindow {
             OnlineSource::Bilibili,
         ];
         let mut results: Vec<AnyElement> = Vec::new();
-        for (index, track) in self.online_tracks.iter().cloned().enumerate() {
+        for (index, track) in self.online_tracks.iter().enumerate() {
             results.push(self.render_online_track_row(index, track, cx));
         }
         let mut cards: Vec<AnyElement> = Vec::new();
@@ -5401,7 +5458,7 @@ impl MainWindow {
     fn render_downloads(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let mut rows: Vec<AnyElement> = Vec::new();
-        for (index, track) in self.online_downloads.iter().cloned().enumerate() {
+        for (index, track) in self.online_downloads.iter().enumerate() {
             rows.push(self.render_online_track_row(index, track, cx));
         }
         div()
@@ -5486,7 +5543,7 @@ impl MainWindow {
     fn render_recognize(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let mut results: Vec<AnyElement> = Vec::new();
-        for (index, track) in self.online_tracks.iter().cloned().enumerate() {
+        for (index, track) in self.online_tracks.iter().enumerate() {
             results.push(self.render_online_track_row(index, track, cx));
         }
         div()

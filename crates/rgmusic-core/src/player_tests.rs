@@ -206,6 +206,19 @@ fn batch_delete_remaps_queue_history_and_shuffle() {
 }
 
 #[test]
+fn batch_delete_drops_stale_unavailable_entries() {
+    let mut p = PlayerController::default();
+    p.set_queue(vec![QueueItem::track(1), QueueItem::track(2)], 0);
+    p.unavailable
+        .insert("track:1".into(), "无版权".into());
+    p.unavailable
+        .insert("track:2".into(), "已失效".into());
+    p.sync_after_delete(&[1]);
+    assert!(!p.unavailable.contains_key("track:1"));
+    assert_eq!(p.unavailable.get("track:2").map(String::as_str), Some("已失效"));
+}
+
+#[test]
 fn cold_restore_seek_is_cancelled_by_manual_seek() {
     let mut p = PlayerController::default();
     p.set_queue(

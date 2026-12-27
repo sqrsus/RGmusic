@@ -10,7 +10,7 @@
 //!   removes its sprite-atlas tiles on all windows (the atlas also reaps dropped images
 //!   automatically on subsequent frames).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
@@ -18,47 +18,51 @@ use gpui::{
     Window,
 };
 
-/// Conservative per-entry footprint before decoding finishes (256 KB).
-const PLACEHOLDER_BYTES: u64 = 256 * 1024;
+/// Conservative per-entry footprint before decoding finishes (128 KB).
+/// Kept small enough that a burst of list covers does not evict already decoded
+/// entries while their loads are still in flight.
+const PLACEHOLDER_BYTES: u64 = 128 * 1024;
 
 struct Entry {
     item: ImageCacheItem,
     bytes: u64,
-}
-
-/// Tracks most-recently-used order of resource hashes without retaining dead keys.
-#[derive(Default)]
-struct LruOrder(VecDeque<u64>);
-
-impl LruOrder {
-    fn touch(&mut self, key: u64) {
-        if let Some(pos) = self.0.iter().position(|k| *k == key) {
-            self.0.remove(pos);
-        }
-        self.0.push_back(key);
-    }
-
-    fn pop_oldest(&mut self) -> Option<u64> {
-        self.0.pop_front()
-    }
+    seq: u64,
 }
 
 pub struct BoundedImageCache {
     entries: HashMap<u64, Entry>,
-    lru: LruOrder,
     budget_bytes: u64,
     max_entries: usize,
     current_bytes: u64,
+    next_seq: u64,
+}
+
+/// Pick the least-recently-used key without allocating or mutating any queue.
+/// `protect` keeps the just-requested entry alive when it is the only one left,
+/// avoiding decode/re-upload thrash for an oversized cover.
+fn oldest_key<T>(
+    entries: &HashMap<u64, T>,
+    protect: u64,
+    seq_of: impl Fn(&T) -> u64,
+) -> Option<u64> {
+    if entries.len() <= 1 {
+        return None;
+    }
+    entries
+        .iter()
+        .filter(|(&key, _)| key != protect)
+        .min_by_key(|(_, entry)| seq_of(entry))
+        .map(|(&key, _)| key)
 }
 
 impl BoundedImageCache {
     pub fn new_entity(cx: &mut App, budget_bytes: u64, max_entries: usize) -> Entity<Self> {
         let entity = cx.new(|_| Self {
             entries: HashMap::new(),
-            lru: LruOrder::default(),
             budget_bytes: budget_bytes.max(1024 * 1024),
             max_entries: max_entries.max(8),
             current_bytes: 0,
+            next_seq: 0,
         });
         cx.observe_release(&entity, |cache, cx| cache.release_all(cx))
             .detach();
@@ -75,15 +79,14 @@ impl BoundedImageCache {
         for (_, entry) in self.entries.drain() {
             Self::release_entry(entry, cx);
         }
-        self.lru = LruOrder::default();
         self.current_bytes = 0;
     }
 
-    fn evict_overflow(&mut self, cx: &mut App) {
+    fn evict_overflow(&mut self, cx: &mut App, protect: u64) {
         while (self.current_bytes > self.budget_bytes || self.entries.len() > self.max_entries)
             && !self.entries.is_empty()
         {
-            let Some(oldest) = self.lru.pop_oldest() else {
+            let Some(oldest) = oldest_key(&self.entries, protect, |entry| entry.seq) else {
                 break;
             };
             if let Some(entry) = self.entries.remove(&oldest) {
@@ -92,7 +95,6 @@ impl BoundedImageCache {
             }
         }
     }
-
 }
 
 impl ImageCache for BoundedImageCache {
@@ -103,20 +105,22 @@ impl ImageCache for BoundedImageCache {
         cx: &mut App,
     ) -> Option<Result<Arc<RenderImage>, ImageCacheError>> {
         let key = hash(resource);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
         if !self.entries.contains_key(&key) {
-            let item = ImageCacheItem::new(resource, cx);
             self.entries.insert(
                 key,
                 Entry {
-                    item,
+                    item: ImageCacheItem::new(resource, cx),
                     bytes: PLACEHOLDER_BYTES,
+                    seq,
                 },
             );
             self.current_bytes = self.current_bytes.saturating_add(PLACEHOLDER_BYTES);
         }
-        self.lru.touch(key);
         let result = {
             let entry = self.entries.get_mut(&key).expect("just inserted");
+            entry.seq = seq;
             if let Some(Ok(image)) = entry.item.get() {
                 let size = image.size(0);
                 let real_bytes = (size.width.0.max(0) as u64)
@@ -133,7 +137,7 @@ impl ImageCache for BoundedImageCache {
             }
             entry.item.use_image(window)
         };
-        self.evict_overflow(cx);
+        self.evict_overflow(cx, key);
         result
     }
 }
@@ -141,28 +145,19 @@ impl ImageCache for BoundedImageCache {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     #[test]
-    fn lru_touch_moves_key_to_back_without_duplicates() {
-        let mut lru = LruOrder::default();
-        lru.touch(1);
-        lru.touch(2);
-        lru.touch(3);
-        lru.touch(2);
-        assert_eq!(lru.pop_oldest(), Some(1));
-        assert_eq!(lru.pop_oldest(), Some(3));
-        assert_eq!(lru.pop_oldest(), Some(2));
-        assert_eq!(lru.pop_oldest(), None);
-    }
-
-    #[test]
-    fn lru_eviction_order_is_oldest_first() {
-        let mut lru = LruOrder::default();
-        for k in 0..10 {
-            lru.touch(k);
-        }
-        lru.touch(0);
-        assert_eq!(lru.pop_oldest(), Some(1));
-        assert_eq!(lru.pop_oldest(), Some(2));
+    fn oldest_key_skips_protected_entry_and_uses_seq_order() {
+        let mut map: HashMap<u64, u64> = HashMap::new();
+        map.insert(1, 10);
+        map.insert(2, 30);
+        map.insert(3, 20);
+        assert_eq!(oldest_key(&map, 2, |v| *v), Some(1));
+        assert_eq!(oldest_key(&map, 1, |v| *v), Some(3));
+        map.remove(&3);
+        map.remove(&1);
+        // Only the protected entry remains: never evict it alone.
+        assert_eq!(oldest_key(&map, 2, |v| *v), None);
     }
 }
