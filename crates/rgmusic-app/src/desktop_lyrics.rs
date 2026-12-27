@@ -106,31 +106,14 @@ pub struct DesktopLyricsShared {
 
 impl DesktopLyricsShared {
     pub fn new() -> Arc<Self> {
-        let shared = Arc::new(Self {
+        Arc::new(Self {
             font_size: AtomicU32::new(30),
             #[cfg(target_os = "linux")]
             x11_applied_visible: AtomicIsize::new(-1),
             #[cfg(target_os = "linux")]
             x11_applied_lock: AtomicIsize::new(-1),
             ..Self::default()
-        });
-        let weak = Arc::downgrade(&shared);
-        std::thread::Builder::new()
-            .name("lyrics-style".into())
-            .spawn(move || {
-                loop {
-                    std::thread::sleep(Duration::from_millis(40));
-                    let Some(shared) = weak.upgrade() else {
-                        break;
-                    };
-                    let hwnd = shared.hwnd();
-                    if hwnd != 0 {
-                        rgmusic_platform::win::set_lyrics_click_through(hwnd, shared.locked());
-                    }
-                }
-            })
-            .ok();
-        shared
+        })
     }
 
     pub fn update(&self, text: &str, trans: &str, next: &str, title: &str) {
@@ -304,7 +287,6 @@ impl DesktopLyricsView {
                     cx.background_executor()
                         .timer(Duration::from_millis(100))
                         .await;
-                    shared.sync_x11_overlay();
                     let font_size = shared.font_size();
                     let locked = shared.locked();
                     let visible = shared.visible();

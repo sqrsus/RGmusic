@@ -1203,13 +1203,6 @@ impl MainWindow {
         self.sync_preload();
         self.update_desktop_lyrics();
         self.update_taskbar_lyrics();
-        let desktop_hwnd = self.desktop_lyrics.hwnd();
-        if desktop_hwnd != 0 {
-            rgmusic_platform::win::set_lyrics_click_through(
-                desktop_hwnd,
-                self.desktop_lyrics.locked(),
-            );
-        }
         let tray_text = if self.playing {
             let (line, _, _) = self.current_lyric();
             if line.is_empty() {
@@ -6214,6 +6207,7 @@ impl MainWindow {
                                     if hwnd != 0 {
                                         rgmusic_platform::win::configure_lyrics_window(hwnd, locked);
                                     }
+                                    this.desktop_lyrics.sync_x11_overlay();
                                     this.show_toast(if locked { "桌面歌词已锁定".into() } else { "桌面歌词已解锁".into() });
                                     cx.notify();
                                 })),

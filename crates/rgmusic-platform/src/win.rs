@@ -87,30 +87,6 @@ pub fn configure_lyrics_window(hwnd: isize, click_through: bool) {
 pub fn configure_lyrics_window(_hwnd: isize, _click_through: bool) {}
 
 #[cfg(windows)]
-pub fn set_lyrics_click_through(hwnd: isize, click_through: bool) {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetWindowLongW, SetWindowLongW, GWL_EXSTYLE, WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
-    };
-    let hwnd = HWND(hwnd as *mut _);
-    unsafe {
-        let mut ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
-        let before = ex;
-        if click_through {
-            ex |= WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0;
-        } else {
-            ex &= !(WS_EX_TRANSPARENT.0 | WS_EX_NOACTIVATE.0);
-        }
-        if ex != before {
-            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex as i32);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-pub fn set_lyrics_click_through(_hwnd: isize, _click_through: bool) {}
-
-#[cfg(windows)]
 pub fn show_window(hwnd: isize, show: bool) {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE, SW_SHOWNOACTIVATE};
