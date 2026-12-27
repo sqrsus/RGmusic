@@ -244,7 +244,7 @@ fn track_info(meta: TrackMeta) -> TrackInfo {
             meta.sample_rate / 1000,
             meta.bit_depth.max(16)
         )
-    } else if meta.bitrate > 0 {
+    } else if meta.bitrate >= 1000 {
         format!("{}kbps", meta.bitrate / 1000)
     } else if !meta.format.is_empty() {
         meta.format.to_uppercase()
@@ -350,6 +350,43 @@ impl CoreService {
             host,
         );
         rgmusic_core::library::spawn_folder_watcher(core.clone());
+        // B 站功能下架后的残留清理（后台执行，不阻塞启动）：
+        // keyring 凭据清理失败（如桌面密钥环暂不可用）不置完成标记，下次启动重试。
+        {
+            let core_bg = core.clone();
+            let app_data_bg = app_data.clone();
+            std::thread::spawn(move || {
+                let custom_root: Option<std::path::PathBuf> = {
+                    let conn = core_bg.db.lock();
+                    let need_keyring = rgmusic_core::db::get_setting(&conn, "bili_keyring_purged")
+                        .as_deref()
+                        != Some("1");
+                    let custom = rgmusic_core::db::get_setting(&conn, "cache_dir")
+                        .filter(|s| !s.trim().is_empty())
+                        .map(std::path::PathBuf::from);
+                    drop(conn);
+                    if need_keyring && rgmusic_core::credentials::purge_bilibili_keyring() {
+                        let conn = core_bg.db.lock();
+                        rgmusic_core::db::set_setting(&conn, "bili_keyring_purged", "1");
+                    }
+                    custom
+                };
+                // 自定义缓存目录下的 bili-* 边下边播缓存一并清除
+                if let Some(root) = custom_root {
+                    let dir = root.join("downloads");
+                    if dir != app_data_bg.join("downloads") {
+                        if let Ok(rd) = std::fs::read_dir(&dir) {
+                            for entry in rd.flatten() {
+                                if entry.file_name().to_string_lossy().starts_with("bili-") {
+                                    let _ = std::fs::remove_file(entry.path());
+                                }
+                            }
+                        }
+                    }
+                }
+                let _ = std::fs::remove_file(std::env::temp_dir().join("rgmusic_bili_qr.log"));
+            });
+        }
         let event_rx = events.subscribe();
         // Bounded with backpressure (all producers use send_blocking): a stalled
         // or suspended UI can no longer accumulate unbounded Vec<OnlineTrack>
@@ -596,22 +633,6 @@ impl CoreService {
                         let has_more = tracks.len() >= 30;
                         Ok((tracks, 0, has_more))
                     }
-                    OnlineSource::Bilibili => {
-                        let value = rgmusic_core::api::bilibili_search(
-                            keyword.clone(),
-                            None,
-                            Some(page),
-                        )
-                        .await?;
-                        let total = value.get("total").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let tracks = crate::online::parse_songs(source, &value);
-                        let has_more = if total > 0 {
-                            total > offset + tracks.len() as i64
-                        } else {
-                            tracks.len() >= 20
-                        };
-                        Ok((tracks, total, has_more))
-                    }
                     OnlineSource::Navidrome => {
                         let songs = rgmusic_core::api::navidrome_search(
                             &core,
@@ -843,21 +864,6 @@ impl CoreService {
                         )
                         .await
                     }
-                    OnlineSource::Bilibili => {
-                        rgmusic_core::api::bilibili_play(
-                            &core,
-                            request_id,
-                            rgmusic_core::api::bilibili::BiliPlayReq {
-                                rid: track.id.clone(),
-                                title: track.title.clone(),
-                                artist: track.artist.clone(),
-                                album: track.album.clone(),
-                                cover: track.cover.clone(),
-                                duration_ms: track.duration_ms,
-                            },
-                        )
-                        .await
-                    }
                     OnlineSource::Navidrome => {
                         rgmusic_core::api::navidrome_play(
                             &core,
@@ -925,7 +931,7 @@ impl CoreService {
         let tx = self.signal_tx.clone();
         let key = track.key();
         spawn_long_task(move || {
-            if matches!(track.source, OnlineSource::Bilibili | OnlineSource::Navidrome) {
+            if matches!(track.source, OnlineSource::Navidrome) {
                 let _ = tx.send_blocking(CoreSignal::Error(
                     "该音源暂不支持下载".to_string(),
                 ));
@@ -979,23 +985,6 @@ impl CoreService {
         });
     }
 
-    pub fn bilibili_add(&self, input: String) {
-        let core = self.core.clone();
-        let tx = self.signal_tx.clone();
-        spawn_task(move || {
-            match pollster::block_on(rgmusic_core::api::bilibili_add(&core, input)) {
-                Ok(count) => {
-                    let _ = tx.send_blocking(CoreSignal::SourceStatus(format!(
-                        "B 站链接已导入 {count} 首"
-                    )));
-                }
-                Err(error) => {
-                    let _ = tx.send_blocking(CoreSignal::Error(error));
-                }
-            }
-        });
-    }
-
     pub fn online_qr_create(&self, source: OnlineSource) {
         let tx = self.signal_tx.clone();
         spawn_task(move || {
@@ -1004,7 +993,6 @@ impl CoreService {
                     OnlineSource::Netease => rgmusic_core::api::netease_qr_create().await?,
                     OnlineSource::Qq => rgmusic_core::api::qq_qr_create().await?,
                     OnlineSource::Kugou => rgmusic_core::api::kugou_qr_create().await?,
-                    OnlineSource::Bilibili => rgmusic_core::api::bilibili_qr_create().await?,
                     OnlineSource::Navidrome => {
                         return Err("Navidrome 使用账号密码登录".to_string());
                     }
@@ -1044,9 +1032,6 @@ impl CoreService {
                     }
                     OnlineSource::Qq => rgmusic_core::api::qq_qr_check(&core, key).await,
                     OnlineSource::Kugou => rgmusic_core::api::kugou_qr_check(&core, key).await,
-                    OnlineSource::Bilibili => {
-                        rgmusic_core::api::bilibili_qr_check(&core, key).await
-                    }
                     OnlineSource::Navidrome => {
                         Err("Navidrome 使用账号密码登录".to_string())
                     }
@@ -1091,9 +1076,6 @@ impl CoreService {
                     }
                     OnlineSource::Kugou => {
                         rgmusic_core::api::kugou_lyric(&core, track.id.clone()).await
-                    }
-                    OnlineSource::Bilibili => {
-                        rgmusic_core::api::bilibili_lyric(track.id.clone()).await
                     }
                     OnlineSource::Navidrome => {
                         rgmusic_core::api::navidrome_lyric(

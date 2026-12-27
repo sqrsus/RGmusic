@@ -69,7 +69,7 @@ fn public_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// 统一拉取远程封面字节（自动处理 Navidrome 直连→代理路由与 B 站 / QQ 防盗链 Referer）。
+/// 统一拉取远程封面字节（自动处理 Navidrome 直连→代理路由与 QQ 等防盗链 Referer）。
 pub fn fetch_remote_cover_bytes(
     raw_url: &str,
     resolved_url: &str,
@@ -115,9 +115,7 @@ pub fn fetch_remote_cover_bytes(
             .get(resolved_url)
             .set("User-Agent", ua)
             .timeout(Duration::from_secs(10));
-        if resolved_url.contains("hdslb.com") || resolved_url.contains("bilibili.com") {
-            req = req.set("Referer", "https://www.bilibili.com/");
-        } else if resolved_url.contains("gtimg.cn") || resolved_url.contains("qq.com") {
+        if resolved_url.contains("gtimg.cn") || resolved_url.contains("qq.com") {
             req = req.set("Referer", "https://y.qq.com/");
         }
         req.call().map_err(|e| crate::net::sanitize_err(&e))?

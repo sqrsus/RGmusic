@@ -128,7 +128,7 @@ pub struct Word {
 pub struct LyricsPayload {
     pub synced: bool,
     pub lines: Vec<LyricLine>,
-    /// 歌词来源标记（"逐字 KRC"/"行级 LRC"/"字幕 B站"…，诊断用）
+    /// 歌词来源标记（"逐字 KRC"/"行级 LRC"/"逐字 YRC"…，诊断用）
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
 }

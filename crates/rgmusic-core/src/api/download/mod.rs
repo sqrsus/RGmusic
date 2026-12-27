@@ -4,7 +4,7 @@ use serde_json::json;
 use std::io::{Read, Write};
 
 use crate::db;
-use crate::provider_auth::{bili_cookies_opt, kg_prepare, netease_cookie, qq_with_auto_refresh};
+use crate::provider_auth::{kg_prepare, netease_cookie, qq_with_auto_refresh};
 use crate::AppCore;
 // ---------- 在线歌曲收藏到本地 / 歌单导入 ----------
 
@@ -193,14 +193,6 @@ fn download_online_task(core: &std::sync::Arc<AppCore>, req: OnlineSaveReq) -> R
             }
             let (u, ext, label) = url_res?;
             (u, ext, Some(label.to_string()))
-        }
-        "bilibili" => {
-            // rid = "BVxxx-cid"；存为 .m4a（内容是 fragmented MP4，symphonia 可解）。
-            // 登录态取流：会员内容与更高音质
-            let (bvid, cid) = crate::bilibili::parse_rid(&req.id)?;
-            let c = bili_cookies_opt();
-            let (u, _q) = crate::bilibili::audio_stream(&bvid, cid, c.as_ref())?;
-            (u, "m4a".to_string(), None)
         }
         "navidrome" => {
             let conn = core.db.lock();
@@ -430,8 +422,8 @@ fn download_to_dest(
         return finish_err(format!("保存文件失败: {e}"));
     }
 
-    // 3) 取歌词并写标签（失败静默，保留官方双语译文）。B 站缓存是 fragmented MP4：
-    //    lofty 无法安全写标签（可能损坏流），跳过——标题/时长由入库元数据兜底
+    // 3) 取歌词并写标签（失败静默，保留官方双语译文）。若目标容器为 fragmented MP4
+    //    等 lofty 无法安全写标签的格式则跳过——标题/时长由入库元数据兜底
     let lyrics = match req.kind.as_str() {
         "netease" => crate::netease::lyric(
             req.id.parse::<i64>().unwrap_or(0),
@@ -474,22 +466,20 @@ fn download_to_dest(
         }),
         _ => None,
     };
-    if req.kind != "bilibili" {
-        let resolved_cover = if req.cover_url.starts_with("nd-cover://") {
-            crate::cover::resolve_cover_url_if_nd(core, &req.cover_url).unwrap_or_default()
-        } else {
-            req.cover_url.clone()
-        };
-        write_tags(
-            &final_dest,
-            title,
-            &req.artist,
-            &req.album,
-            &req.cover_url,
-            &resolved_cover,
-            lyrics.as_deref(),
-        );
-    }
+    let resolved_cover = if req.cover_url.starts_with("nd-cover://") {
+        crate::cover::resolve_cover_url_if_nd(core, &req.cover_url).unwrap_or_default()
+    } else {
+        req.cover_url.clone()
+    };
+    write_tags(
+        &final_dest,
+        title,
+        &req.artist,
+        &req.album,
+        &req.cover_url,
+        &resolved_cover,
+        lyrics.as_deref(),
+    );
 
     // 4) 解析入库 + 标记已下载 + 保存目录纳入扫描。
     //    明显坏掉的文件（既解不出时长、前端也没给时长、体积又小）不再
@@ -653,12 +643,6 @@ fn http_get_for(kind: &str, url: &str) -> Result<(u64, impl std::io::Read), Stri
         if kind == "qq" {
             req = req
                 .set("Referer", "https://y.qq.com/")
-                .set("User-Agent", crate::net::BROWSER_UA);
-        }
-        if kind == "bilibili" {
-            // B 站 CDN 部分边缘节点裸请求 403
-            req = req
-                .set("Referer", "https://www.bilibili.com/")
                 .set("User-Agent", crate::net::BROWSER_UA);
         }
         req.call()

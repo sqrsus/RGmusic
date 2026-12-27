@@ -5,7 +5,6 @@
 
 pub mod app_core;
 pub mod api;
-pub mod bilibili;
 pub mod cover;
 pub mod credentials;
 pub mod db;

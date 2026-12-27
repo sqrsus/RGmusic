@@ -28,13 +28,11 @@ fn cache() -> &'static RwLock<HashMap<String, Option<String>>> {
 const SERVICE: &str = "RGmusic";
 
 /// 走 keyring 的 token 键
-const KEYS: [&str; 6] = [
+const KEYS: [&str; 4] = [
     "qq_musickey",
     "qq_session",
     "kg_token",
     "netease_music_u",
-    "bili_sessdata",
-    "bili_buvid3",
 ];
 
 fn entry(key: &str) -> Result<keyring::Entry, String> {
@@ -128,4 +126,12 @@ pub fn migrate_legacy(conn: &rusqlite::Connection) {
             let _ = db::set_setting(conn, "qq_wx_refresh_token", "");
         }
     }
+}
+
+/// 清理 B 站已下架功能的系统凭据管理器残留（keyring 删除为幂等操作）。
+/// 返回两个键是否都清理成功；凭据管理器暂不可用时返回 false，供调用方稍后重试。
+pub fn purge_bilibili_keyring() -> bool {
+    let s1 = set("bili_sessdata", "").is_ok();
+    let s2 = set("bili_buvid3", "").is_ok();
+    s1 && s2
 }

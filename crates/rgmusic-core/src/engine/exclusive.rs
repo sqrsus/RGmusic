@@ -43,7 +43,7 @@ impl Engine {
                 }
             }
             *self.excl.write() = None;
-            // DASH（B 站 fMP4）由 helper 走 symphonia 直连源（rodio 会 panic），
+            // fMP4 / MP4 容器由 helper 走 symphonia 直连源（rodio 多轨 MP4 兼容差），
             // 其余格式 rodio 解码 + skip_duration
             let (src, skip_ms) = match source {
                 Some(s) => (s, skip_ms),

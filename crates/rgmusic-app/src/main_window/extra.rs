@@ -161,7 +161,6 @@ impl MainWindow {
                     .unwrap_or_default();
             }
             "nd_albums" => self.nd_albums = cards_from_value(value, &["id"]),
-            "bili_fav_folders" => self.bili_fav_folders = cards_from_value(value, &["id", "mediaId"]),
             "save_dir" => self.save_dir = text_at(value, &["dir", "path", "saveDir"]),
             "cache_dir" => self.cache_dir = text_at(value, &["dir", "path", "cacheDir"]),
             "source_status" => {
@@ -194,11 +193,6 @@ impl MainWindow {
                             .collect()
                     })
                     .unwrap_or_default();
-            }
-            "bili_video_info" => {
-                if let Some(arr) = value.as_array() {
-                    self.show_toast(format!("B 站视频曲目 {} 首", arr.len()).into());
-                }
             }
             _ => {}
         }
@@ -986,12 +980,12 @@ impl MainWindow {
         let mut card = ui::card(t)
             .p(px(18.0))
             .gap_3()
-            .child(div().text_size(px(14.0)).text_color(t.text).child("自定义 URL / B 站视频音源"))
+            .child(div().text_size(px(14.0)).text_color(t.text).child("自定义 URL 音频音源"))
             .child(
                 div()
                     .text_size(px(12.0))
                     .text_color(t.text_muted)
-                    .child("支持音频文件直链（mp3/flac 等，不支持 m3u8）与 B 站视频链接；可直接播放或保存到列表。"),
+                    .child("支持音频文件直链（mp3/flac 等，不支持 m3u8）；可直接播放或保存到列表。"),
             )
             .child(input_box(self.source_url_input.clone().into_any_element()))
             .child(

@@ -1,27 +1,12 @@
 # P5 core API 映射清单
 
-由 `crates/rgmusic-core/src/api` 与 `crates/rgmusic-app/src` 的当前源码核对生成。
+由 `scripts/gen_p5_api_mapping.py` 扫描 `crates/rgmusic-core/src/api` 自动生成，不要手工编辑。
 
 - `UI 已接入`：`crates/rgmusic-app/src` 中存在同名函数的调用或 CoreService 包装入口（包括直接调用平台 host 的同功能入口）。
 - `核心已映射`：核心层已实现并测试，但当前 GPUI 界面尚未调用/暴露该能力。
 
 | 模块 | 方法 | 状态 |
 | --- | --- | --- |
-| bilibili.rs | `bilibili_add` | UI 已接入 |
-| bilibili.rs | `bilibili_qr_create` | UI 已接入 |
-| bilibili.rs | `bilibili_qr_check` | UI 已接入 |
-| bilibili.rs | `bilibili_status` | UI 已接入 |
-| bilibili.rs | `bilibili_logout` | UI 已接入 |
-| bilibili.rs | `bilibili_lyric` | UI 已接入 |
-| bilibili.rs | `bilibili_search` | UI 已接入 |
-| bilibili.rs | `bilibili_space` | UI 已接入 |
-| bilibili.rs | `bilibili_space_more` | UI 已接入 |
-| bilibili.rs | `bilibili_fav_folders` | UI 已接入 |
-| bilibili.rs | `bilibili_fav_list` | UI 已接入 |
-| bilibili.rs | `bilibili_space_collection` | UI 已接入 |
-| bilibili.rs | `bilibili_space_collection_more` | 核心已映射 |
-| bilibili.rs | `bilibili_video_info` | UI 已接入 |
-| bilibili.rs | `bilibili_play` | UI 已接入 |
 | cover.rs | `fetch_cover` | 核心已映射 |
 | cover.rs | `extract_cover_palette` | 核心已映射 |
 | desktop_lyrics.rs | `desktop_lyrics_open` | 核心已映射 |
@@ -205,4 +190,4 @@
 | window.rs | `get_app_info` | UI 已接入 |
 | window.rs | `open_url` | UI 已接入 |
 
-合计 197 个公开 API：UI 已接入 168 个，核心已映射 29 个。
+合计 182 个公开 API：UI 已接入 154 个，核心已映射 28 个。

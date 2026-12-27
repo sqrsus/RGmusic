@@ -4,7 +4,6 @@
 //! the shared `AppCore` handle.  Window / tray / taskbar work is delegated
 //! through `core.host`, events go through `core.events`.
 
-pub mod bilibili;
 pub mod cover;
 pub mod desktop_lyrics;
 pub mod download;
@@ -24,7 +23,6 @@ pub mod sources;
 pub mod updater;
 pub mod window;
 
-pub use bilibili::*;
 pub use cover::*;
 pub use desktop_lyrics::*;
 pub use download::*;

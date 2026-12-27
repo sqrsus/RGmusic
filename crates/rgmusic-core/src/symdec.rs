@@ -1,5 +1,5 @@
 //! symphonia 直连的文件解码源：用于 rodio 的 symphonia 包装层无法初始化的
-//! fragmented MP4（B 站 DASH m4s 缓存，rodio 0.20.1 初始化时把 SeekError
+//! fragmented MP4（fMP4 分片流缓存，rodio 0.20.1 初始化时把 SeekError
 //! 视为 unreachable 直接 panic）。本模块直接探针+解码，实现 rodio::Source；
 //! seek 通过 open_at 跳包实现（demux 级，不解码，瞬时完成）；
 //! 缓冲全部持久复用，不在音频回调线程分配内存（避免爆音）。
@@ -92,7 +92,7 @@ impl SymphoniaSource {
     /// 流式打开（边下边播）：数据源是阻塞式"会生长的文件"读取器，
     /// 读取越过下载前沿时由读取器内部等待，解码逻辑与本地文件完全一致。
     ///
-    /// 优先以非寻址增量流模式打开：B 站 DASH fMP4（`ftyp + moov + sidx + moof/mdat...`）
+    /// 优先以非寻址增量流模式打开：fMP4 分片流（`ftyp + moov + sidx + moof/mdat...`）
     /// 与 faststart m4a 读完前几 KB 的 `moov` 即刻返回开播，避免 IsoMp4Reader 在可寻址模式下
     /// 扫描全文件 atom 一直阻塞到 100% 下载完成；仅当 `moov` 位于文件尾部导致非寻址打开失败时，
     /// 自动回退可寻址模式等待完整容器头。
@@ -444,7 +444,7 @@ impl SymphoniaSource {
                     return true;
                 }
                 Err(SymphoniaError::DecodeError(e)) => {
-                    // 单包解码失败可跳过（B 站流末尾偶有坏包），连续失败才放弃
+                    // 单包解码失败可跳过（分片流末尾偶有坏包），连续失败才放弃
                     self.errors += 1;
                     eprintln!("[symdec] 解码错误（ts={}）: {e}", packet.ts());
                     if self.errors >= MAX_DECODE_ERRORS {

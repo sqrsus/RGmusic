@@ -292,7 +292,12 @@ impl Engine {
                     let p = e.path();
                     let name = e.file_name().to_string_lossy().into_owned();
                     let is_part = p.extension().and_then(|x| x.to_str()) == Some("part");
-                    let recognized = ["net-", "qq-", "kug-", "bili-", "nd-", "url-"]
+                    // B 站音源已下架：bili- 开头的旧边下边播缓存无论新旧一律清除
+                    if name.starts_with("bili-") {
+                        let _ = std::fs::remove_file(&p);
+                        continue;
+                    }
+                    let recognized = ["net-", "qq-", "kug-", "nd-", "url-"]
                         .iter()
                         .any(|p| name.starts_with(p));
                     if (!recognized || is_part)
@@ -413,8 +418,7 @@ impl Engine {
                 old.cancel_readers();
             }
         }
-        // B 站无论缓存是否完整都实时均衡，避免叠加标签增益。
-        let rg_db = if keep_streaming || info.kind == "bilibili" {
+        let rg_db = if keep_streaming {
             0.0
         } else {
             crate::library::probe_replay_gain(Path::new(&info.path))
@@ -525,15 +529,9 @@ impl Engine {
         Ok((Box::new(decoder), skip_ms))
     }
 
-    fn wrap_source<S: Source>(&self, src: S, info: &TrackInfo, ms: u64) -> EqSource<S> {
-        EqSource::with_base(
-            src,
-            self.eq.clone(),
-            self.pos_ms.clone(),
-            ms as f64,
-            info.kind == "bilibili",
-        )
-        .with_fx(self.fx.clone())
+    fn wrap_source<S: Source>(&self, src: S, _info: &TrackInfo, ms: u64) -> EqSource<S> {
+        EqSource::with_base(src, self.eq.clone(), self.pos_ms.clone(), ms as f64)
+            .with_fx(self.fx.clone())
     }
 
     fn start<S>(&self, src: S, info: TrackInfo) -> Result<(), String>
@@ -889,7 +887,7 @@ impl Engine {
         }
     }
 
-    /// FLAC / MP4 容器（m4a、B 站 DASH 缓存等）专用：重开文件并丢弃到目标时长，重建播放链。
+    /// FLAC / MP4 容器（m4a 等）专用：重开文件并丢弃到目标时长，重建播放链。
     /// 边下边播中的曲目同样适用（流读取器按包跳转到目标位置，缺失数据阻塞等待）。
     fn rebuild_at(&self, info: &TrackInfo, ms: u64, ticket: (u64, u64)) -> Result<(), String> {
         let (src, ms) = self.open_current_source(&info.path, ms)?;
@@ -1082,7 +1080,7 @@ impl Engine {
     }
 }
 
-/// 嗅探文件是否为 MP4 容器（mp4/m4a/m4b、B 站 DASH 缓存均属此族）。
+/// 嗅探文件是否为 MP4 容器（mp4/m4a/m4b 均属此族）。
 /// MP4 族一律走 symphonia 直连源（symdec）：rodio 的包装层对多轨 MP4
 /// 会把视频轨帧数混进音轨时基算出错误总时长（0.22.2），且历史版本对
 /// MP4 初始化直接 panic；symdec 选轨/时长/seek 均正确。

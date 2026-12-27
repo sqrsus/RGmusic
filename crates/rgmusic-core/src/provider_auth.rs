@@ -1,4 +1,4 @@
-//! 在线音源账号会话与凭据制备层：集中管理网易云 / QQ（含自动续期与后台保活）/ 酷狗（含设备注册）/ B 站凭据读取。
+//! 在线音源账号会话与凭据制备层：集中管理网易云 / QQ（含自动续期与后台保活）/ 酷狗（含设备注册）凭据读取。
 //! 供 `main.rs` 与各 `commands/*` 共用，彻底消除 `commands/download`、`commands/lyrics`、`commands/sources`
 //! 与各平台命令模块之间的横向互相引用。
 
@@ -17,35 +17,6 @@ use crate::AppCore;
 
 pub(crate) fn netease_cookie() -> Option<String> {
     crate::credentials::get("netease_music_u").filter(|s| !s.is_empty())
-}
-
-// ---------- B 站 ----------
-
-/// 阻塞线程内取 B 站 cookie：有 SESSDATA 用登录态；未登录也带 buvid3 指纹降风控。
-/// 注：`login_buvid3()` 缓存未命中时会发同步 HTTP，必须在阻塞线程内调用。
-pub(crate) fn bili_cookies_opt() -> Option<crate::bilibili::BiliCookies> {
-    let sessdata = crate::credentials::get("bili_sessdata").unwrap_or_default();
-    let buvid3 = crate::credentials::get("bili_buvid3").unwrap_or_default();
-    if sessdata.is_empty() && buvid3.is_empty() {
-        return Some(crate::bilibili::BiliCookies {
-            sessdata: String::new(),
-            buvid3: crate::bilibili::login_buvid3(),
-        });
-    }
-    Some(crate::bilibili::BiliCookies { sessdata, buvid3 })
-}
-
-/// 需要登录态的 B 站调用（必须在阻塞线程内调用）：取出 SESSDATA cookie，未登录报错。
-pub(crate) fn bili_cookies_req() -> Result<crate::bilibili::BiliCookies, String> {
-    let c = bili_cookies_opt().unwrap_or(crate::bilibili::BiliCookies {
-        sessdata: String::new(),
-        buvid3: String::new(),
-    });
-    if c.sessdata.is_empty() {
-        return Err("请先扫码登录 B 站账号"
-        .into());
-    }
-    Ok(c)
 }
 
 // ---------- 酷狗 ----------

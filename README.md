@@ -8,25 +8,25 @@
 
 | 模块 | 核心亮点 |
 | --- | --- |
-| **纯 Rust 播放引擎** | `symphonia` 无 FFmpeg 全格式解码（MP3 / FLAC / WAV / OGG / M4A / AAC / ALAC / B 站 DASH fMP4）、全格式 `O(1)` 瞬时定位、本地预载无缝切歌、10 段 EQ + 防削波 + WSOLA 变速不变调、**B 站实时响度均衡**、设备热切换与 **Windows WASAPI 独占直通** |
-| **全源曲库与识曲** | 本地媒体库（`rayon` 并行增量扫描、目录监听、标签编辑）；网易云 / QQ 音乐 / 酷狗（搜索、榜单、分源音质与播放；网易云支持每日推荐与扫码登录）；B 站搜视频、链接/收藏夹/UP 主导入与 DASH 播放；Navidrome（连接、搜索、播放与歌词）；受支持在线源单曲下载；**网易云 AFP + Shazam 双引擎听歌识曲** |
+| **纯 Rust 播放引擎** | `symphonia` 无 FFmpeg 全格式解码（MP3 / FLAC / WAV / OGG / M4A / AAC / ALAC 及 fMP4 容器）、全格式 `O(1)` 瞬时定位、本地预载无缝切歌、10 段 EQ + 防削波 + WSOLA 变速不变调、**ReplayGain 响度均衡**、设备热切换与 **Windows WASAPI 独占直通** |
+| **全源曲库与识曲** | 本地媒体库（`rayon` 并行增量扫描、目录监听、标签编辑）；网易云 / QQ 音乐 / 酷狗（搜索、榜单、分源音质与播放、扫码登录；网易云支持每日推荐）；Navidrome（连接、搜索、播放与歌词）；自定义 URL 直链音源与受支持在线源下载；**网易云 AFP + Shazam 双引擎听歌识曲** |
 | **逐字歌词与桌面歌词** | LRC（UTF-8/GBK）/ 内嵌标签 / `yrc` / `QRC` / `KRC` 逐字卡拉 OK、三源官方双语翻译、本地曲库自动匹配；支持 **播放页、悬浮桌面歌词、Windows Direct2D 任务栏歌词** |
 | **主题外观** | **四套界面风格**（标准 / 复古拟物 / 液态玻璃 / 丁未祥羊）× 深浅双模式、强调色自定义、**15 款内置皮肤原画**（含实时 36 段 FFT 律动黑胶）+ 自定义图片皮肤、皮肤透明度与音频律动开关 |
-| **系统集成与安全** | Windows SMTC / 原生 `RegisterHotKey` 全局热键（启动时注册默认绑定，暂不支持改键）/ 系统托盘 / 单实例保护；OS 凭据管理器无明文存储；**SHA-256 + Ed25519（`.sig`）验签自动更新** |
+| **系统集成与安全** | Windows SMTC / 原生 `RegisterHotKey` 全局热键（支持设置页录制改键与恢复默认）/ 系统托盘 / 单实例保护；OS 凭据管理器无明文存储；**SHA-256 + Ed25519（`.sig`）验签自动更新** |
 
 <details>
 <summary><b>展开快捷键与实现细节</b></summary>
 
 ### 快捷键
 - **应用内**：`Space` 播放/暂停、`Ctrl + ←/→` 上/下一首、`Ctrl + ↑/↓` 音量、`Ctrl + F` 聚焦搜索、`Ctrl + T` 切换主题、`Ctrl + ,` 打开设置、`Esc` 关闭浮层、`Ctrl + Q` 退出。
-- **Windows 系统级全局热键**：基于原生 Win32 `RegisterHotKey`，启动时注册默认绑定（`Ctrl+Alt+P` 播放/暂停、`Ctrl+Alt+←/→` 切歌、`Ctrl+Alt+↑/↓` 音量、`Ctrl+Alt+L` 桌面歌词、`Ctrl+Alt+H` 喜欢），主窗口隐藏到托盘时仍可在任意应用前景下操控；改键设置当前仅保留核心 API，尚未在界面暴露。
+- **Windows 系统级全局热键**：基于原生 Win32 `RegisterHotKey`，启动时注册默认绑定（`Ctrl+Alt+P` 播放/暂停、`Ctrl+Alt+←/→` 切歌、`Ctrl+Alt+↑/↓` 音量、`Ctrl+Alt+L` 桌面歌词、`Ctrl+Alt+H` 喜欢），主窗口隐藏到托盘时仍可在任意应用前景下操控；可在设置页点击热键项直接按键录制改键、恢复默认，录制期间自动释放系统热键占用避免冲突。
 
 ### 在线音源与本地库
-- **网易云 / QQ 音乐 / 酷狗（当前界面）**：在线关键词搜索、QQ / 酷狗 / 网易云榜单与播放、分源音质（标准 128k / HQ 320k / SQ 无损 FLAC / Hi-Res 24bit，按账号既有权益获取）；网易云额外提供每日推荐与 App 扫码登录。QQ / 酷狗扫码登录、搜索联想/typed search、歌手/专辑/歌单详情、私人 FM、用户歌单与歌单导入目前仅在核心 API 层实现，界面尚未接入。
-- **B 站与 Navidrome（当前界面）**：B 站支持关键词搜视频、视频链接 / BV 号 / `b23.tv` 短链、收藏夹与 UP 主链接导入、视频播放与字幕歌词；B 站扫码登录与空间细分列表暂未接入界面。Navidrome 支持服务器连接/凭据保存、搜索、播放与歌词；专辑墙、全曲库、下载与连接诊断暂未接入界面。
+- **网易云 / QQ 音乐 / 酷狗（当前界面）**：在线关键词搜索、榜单与播放、分源音质（标准 128k / HQ 320k / SQ 无损 FLAC / Hi-Res 24bit，按账号既有权益获取）；三源均支持 App 扫码登录；另支持搜索联想、歌手/专辑/歌单详情、私人 FM、用户歌单与歌单导入等入口。
+- **Navidrome 与自定义直链（当前界面）**：Navidrome 支持服务器连接/凭据保存/忘记服务器、搜索、专辑与全曲库浏览、播放与歌词；支持添加自定义 HTTP/HTTPS 音频直链音源（可直接播放或保存到列表）。
 - **听歌识曲**：当前界面从 Windows WASAPI Loopback 系统内录采集，网易云原生音频指纹主引擎（`hyai_1.2.0`）+ Shazam 兜底；麦克风输入源仅核心 API 支持。
 - **本地媒体库**：SQLite WAL 持久化、按 `mtime`/`size` 增量更新、目录变更实时监听、内嵌标签编辑与写回、哈希去重封面缓存。
-- **下载与设置（当前界面）**：网易云 / QQ / 酷狗单曲可下载并在“下载管理”查看列表（暂未提供打开下载目录、取消下载、歌单批量下载；B 站 / Navidrome 不支持应用内下载）；设置页可切换主题/皮肤、音质、WASAPI 独占、关闭行为、自动更新、任务栏歌词与缓存清理，缓存目录/上限、系统语言与全局热键改键暂未接入界面。
+- **下载与设置（当前界面）**：网易云 / QQ / 酷狗单曲可下载，支持打开/选择下载目录、歌单批量下载并在“下载管理”查看（Navidrome 不支持应用内下载）；设置页支持主题/皮肤、音质、WASAPI 独占与输出设备、关闭行为、自动更新、任务栏歌词、缓存清理及缓存目录/上限、全局热键改键与睡眠定时。
 
 > 核心 API 与当前 GPUI 界面的逐项接入状态见 [docs/P5-API-MAPPING.md](docs/P5-API-MAPPING.md)（由 `python3 scripts/gen_p5_api_mapping.py` 生成）。
 
@@ -53,7 +53,7 @@
 │   │   ├── src/eq/               #   10 段 EQ、防削波、响度均衡、WSOLA 变速不变调
 │   │   ├── src/db/               #   SQLite WAL（tracks / playlists / online / settings）
 │   │   ├── src/library/          #   本地曲库扫描、标签/封面提取
-│   │   ├── src/netease/ qq/ kugou/ bilibili/ navidrome.rs
+│   │   ├── src/netease/ qq/ kugou/ navidrome.rs
 │   │   ├── src/recognize/        #   听歌识曲（AFP + Shazam）
 │   │   ├── src/updater.rs        #   GitHub Release 自动更新与 Ed25519 验签
 │   │   └── examples/asset_signer.rs  # 离线 .sig 签名工具
@@ -105,7 +105,7 @@ powershell -ExecutionPolicy Bypass -File installer\build.ps1
 
 ## 📌 Roadmap
 
-- [ ] 补齐核心 API 的界面入口（QQ/酷狗/B 站登录、歌单/FM、Navidrome 专辑墙、全局热键改键、下载管理增强等）
+- [ ] 补齐剩余核心 API 的界面入口（见 `docs/P5-API-MAPPING.md` 中标记为「核心已映射」的接口）
 - [ ] Linux / macOS 窗口、桌面歌词与打包（P8）
 - [x] 四套主题风格与 15 款内置皮肤原画（P6）
 - [x] GPUI 全量迁移与 Windows Cargo/Inno Setup 发布链路（P7）

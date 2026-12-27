@@ -50,7 +50,7 @@ fn quality_label(meta: &TrackMeta) -> String {
             meta.sample_rate / 1000,
             meta.bit_depth.max(16)
         )
-    } else if meta.bitrate > 0 {
+    } else if meta.bitrate >= 1000 {
         format!("{}kbps", meta.bitrate / 1000)
     } else if !meta.format.is_empty() {
         meta.format.to_uppercase()

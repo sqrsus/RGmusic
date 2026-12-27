@@ -20,25 +20,25 @@ A native desktop music player built entirely in **Rust + GPUI** — no WebView, 
 
 | Area | Highlights |
 | --- | --- |
-| **Pure-Rust Playback Engine** | Zero-FFmpeg decoding via `symphonia` (MP3 / FLAC / WAV / OGG / M4A / AAC / ALAC / Bilibili DASH fMP4), `O(1)` seeking, seamless local track preloading, 10-band EQ + anti-clipping + WSOLA pitch-preserving speed, **real-time loudness leveling for Bilibili**, hot-swappable output devices, and **Windows WASAPI Exclusive passthrough** |
-| **Multi-Source Library & ID** | Local library (`rayon` parallel incremental scan, folder watcher, built-in tag editor); NetEase / QQ Music / Kugou (search, charts, per-source quality, playback; NetEase also daily recommendations and QR login); Bilibili search, link/favorites/creator import and DASH playback; Navidrome (connect, search, play, lyrics); single-track downloads for supported online sources; **NetEase AFP + Shazam song recognition** |
+| **Pure-Rust Playback Engine** | Zero-FFmpeg decoding via `symphonia` (MP3 / FLAC / WAV / OGG / M4A / AAC / ALAC and fMP4 containers), `O(1)` seeking, seamless local track preloading, 10-band EQ + anti-clipping + WSOLA pitch-preserving speed, **ReplayGain loudness normalization**, hot-swappable output devices, and **Windows WASAPI Exclusive passthrough** |
+| **Multi-Source Library & ID** | Local library (`rayon` parallel incremental scan, folder watcher, built-in tag editor); NetEase / QQ Music / Kugou (search, charts, per-source quality, playback, QR login; NetEase also daily recommendations); Navidrome (connect, search, play, lyrics); custom direct-URL sources and downloads for supported online sources; **NetEase AFP + Shazam song recognition** |
 | **Word-Synced & Desktop Lyrics** | `.lrc` / embedded tags / `yrc` / `QRC` / `KRC` karaoke, official bilingual translations, auto matching for local tracks; **Now Playing page, Floating Desktop Overlay, Windows Direct2D Taskbar Lyrics** |
 | **Themes & Skins** | **Four UI Themes** (Standard / Skeuomorphic / Liquid Glass / Year of the Sheep) × Light & Dark, custom accent color, **15 built-in skin artworks** (including 36-band FFT Vinyl) + custom image skins, skin opacity & audio-reactivity toggle |
-| **OS Integration & Security** | Windows SMTC / native `RegisterHotKey` global shortcuts (default bindings registered at startup; rebinding not yet editable in UI) / system tray / single-instance guard; OS keyring credential storage; **SHA-256 + Ed25519 (`.sig`) verified auto-updater** |
+| **OS Integration & Security** | Windows SMTC / native `RegisterHotKey` global shortcuts (rebindable via key recording in Settings) / system tray / single-instance guard; OS keyring credential storage; **SHA-256 + Ed25519 (`.sig`) verified auto-updater** |
 
 <details>
 <summary><b>Expand shortcuts & implementation notes</b></summary>
 
 ### Shortcuts
 - **In-App**: `Space` Play/Pause, `Ctrl + ←/→` Prev/Next, `Ctrl + ↑/↓` Volume, `Ctrl + F` Focus Search, `Ctrl + T` Toggle theme, `Ctrl + ,` Open settings, `Esc` Close overlays, `Ctrl + Q` Quit.
-- **Windows Global Hotkeys**: Native Win32 `RegisterHotKey`; default bindings (`Ctrl+Alt+P` Play/Pause, `Ctrl+Alt+←/→` Prev/Next, `Ctrl+Alt+↑/↓` Volume, `Ctrl+Alt+L` Desktop lyrics, `Ctrl+Alt+H` Like) are registered at startup and work while the main window is hidden to tray. Rebinding currently exists only as a core API, not in the UI.
+- **Windows Global Hotkeys**: Native Win32 `RegisterHotKey`; default bindings (`Ctrl+Alt+P` Play/Pause, `Ctrl+Alt+←/→` Prev/Next, `Ctrl+Alt+↑/↓` Volume, `Ctrl+Alt+L` Desktop lyrics, `Ctrl+Alt+H` Like) are registered at startup and work while the main window is hidden to tray. Rebinding and reset-to-default are available in Settings via interactive key recording (OS hotkey capture is temporarily released while recording).
 
 ### Sources & Updates
-- **NetEase / QQ Music / Kugou (current UI)**: Online keyword search, QQ/Kugou/NetEase charts, playback, and per-source quality respecting account entitlements; NetEase also supports daily recommendations and app QR sign-in. QQ/Kugou QR login, live suggestions/typed search, artist/album/playlist details, personal FM, user playlists and playlist import exist in the core API but are not exposed in the UI yet.
-- **Bilibili & Navidrome (current UI)**: Bilibili supports keyword video search, link/BV/`b23.tv`/favorites/creator import, playback and subtitle lyrics; Bilibili QR login and detailed space lists are not wired into the UI yet. Navidrome supports server connect/credential storage, search, playback and lyrics; album wall, full library, downloads and connection diagnostics are not exposed in the UI yet.
+- **NetEase / QQ Music / Kugou (current UI)**: Online keyword search, charts, playback, and per-source quality respecting account entitlements; app QR sign-in is available for all three sources; live suggestions, artist/album/playlist details, personal FM, user playlists and playlist import are also wired in the UI.
+- **Navidrome & Custom Direct URLs (current UI)**: Navidrome supports server connect/credential storage/forget server, search, album and full-library browsing, playback and lyrics. Custom HTTP/HTTPS audio direct URLs can be added and managed as URL sources for immediate playback or saving to a list.
 - **Song Recognition**: The UI captures Windows WASAPI Loopback; NetEase AFP primary engine with Shazam fallback. Microphone capture is currently core-API-only.
 - **Local Library**: SQLite WAL, `mtime`/`size` incremental scan, live folder watcher, embedded tag editing, deduplicated cover cache.
-- **Downloads & Settings (current UI)**: Single-track downloads for NetEase/QQ/Kugou are listed in the Downloads page. Opening the download folder, cancelling downloads and batch playlist downloads are not available; Bilibili/Navidrome in-app download is unsupported. Settings cover themes/skins, quality, WASAPI exclusive mode, close behavior, auto-update, taskbar lyrics and cache clearing; cache directory/limit, system language and hotkey rebinding are not exposed in the UI yet.
+- **Downloads & Settings (current UI)**: Single-track downloads for NetEase/QQ/Kugou, choosing/opening the download folder and batch playlist downloads are supported and listed in the Downloads page (Navidrome in-app download is unsupported). Settings cover themes/skins, quality, WASAPI exclusive mode and output device, close behavior, auto-update, taskbar lyrics, cache clearing plus cache directory/limit, global hotkey rebinding and sleep timer.
 
 > See [docs/P5-API-MAPPING.md](docs/P5-API-MAPPING.md) for the generated per-API state of the core layer versus the current GPUI UI (`python3 scripts/gen_p5_api_mapping.py`).
 - **Verified Updates**: Default update repo is `sqrsus/RGmusic`, overridable via `RGMUSIC_UPDATE_REPO` (`owner/name`).
@@ -63,7 +63,7 @@ A native desktop music player built entirely in **Rust + GPUI** — no WebView, 
 │   │   ├── src/eq/               #   10-band EQ, anti-clip, loudness leveling, WSOLA
 │   │   ├── src/db/               #   SQLite WAL (tracks / playlists / online / settings)
 │   │   ├── src/library/          #   Local scanner, tags & covers
-│   │   ├── src/netease/ qq/ kugou/ bilibili/ navidrome.rs
+│   │   ├── src/netease/ qq/ kugou/ navidrome.rs
 │   │   ├── src/recognize/        #   Song recognition (AFP + Shazam)
 │   │   ├── src/updater.rs        #   GitHub Release updater & Ed25519 verification
 │   │   └── examples/asset_signer.rs  # Offline .sig signer
@@ -115,7 +115,7 @@ NetEase Cloud Music, QQ Music, and Kugou integrations access each platform solel
 
 ## 📌 Roadmap
 
-- [ ] Expose remaining core APIs in the UI (QQ/Kugou/Bilibili login, playlists/FM, Navidrome album wall, hotkey rebinding, download management improvements)
+- [ ] Expose remaining core APIs in the UI (see entries marked `核心已映射` in `docs/P5-API-MAPPING.md`)
 - [ ] Linux / macOS windows, desktop lyrics & packaging (P8)
 - [x] Four UI themes and 15 built-in skin artworks (P6)
 - [x] Full GPUI migration and Windows Cargo / Inno Setup release pipeline (P7)

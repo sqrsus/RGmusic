@@ -192,7 +192,7 @@ pub struct StreamingFile {
     /// 打开时的读取器代次（cancel_readers 递增后本读取器立即按 EOF 退出）
     gen: u64,
     /// 是否向 symphonia 声明可寻址：
-    /// fragmented MP4（B 站 DASH m4s）若声明可寻址，IsoMp4Reader::try_new 会顺序扫描
+    /// fragmented MP4（fMP4 分片流）若声明可寻址，IsoMp4Reader::try_new 会顺序扫描
     /// 全文件全部顶层 atom 直到 100% EOF，导致边下边播退化成整段下完才起播；
     /// 声明为 false 时 IsoMp4Reader 读到 moov/sidx 即刻返回，按 moof+mdat 增量边下边播。
     seekable: bool,
@@ -204,7 +204,7 @@ impl StreamingFile {
         Self::open_with_mode(shared, true)
     }
 
-    /// 以非寻址增量流模式打开（供 B 站 DASH fMP4 / faststart m4a 真正边下边播使用）
+    /// 以非寻址增量流模式打开（供 fMP4 / faststart m4a 真正边下边播使用）
     pub fn open_unseekable(shared: Arc<StreamingDownload>) -> io::Result<Self> {
         Self::open_with_mode(shared, false)
     }
@@ -309,7 +309,7 @@ impl Seek for StreamingFile {
 }
 
 impl symphonia::core::io::MediaSource for StreamingFile {
-    /// B 站 DASH fMP4 / faststart MP4 必须报 `false`，否则 symphonia IsoMp4Reader::try_new
+    /// fMP4 / faststart MP4 必须报 `false`，否则 symphonia IsoMp4Reader::try_new
     /// 会扫描全文件所有顶层 atom 直至 100% EOF，阻塞直到整段下载完成。
     fn is_seekable(&self) -> bool {
         self.seekable && self.shared.snapshot().1 > 0
@@ -438,105 +438,6 @@ mod tests {
             "解码未经历阻塞等待，疑似一次性读完"
         );
         writer.join().unwrap();
-        let _ = std::fs::remove_file(&dest);
-    }
-
-    /// 实网验证 B 站真实 DASH m4s 边下边播：
-    /// 模拟慢速下载（64KB / 60ms），验证 128KB 预缓冲达标后 `open_streaming` 与首批样本解码
-    /// 必须在整段下完之前（done == false, ready < total/2）即刻完成，绝不阻塞等 100% 下载。
-    #[test]
-    #[ignore]
-    fn live_bili_m4s_starts_before_download_completes() {
-        use std::io::Write as _;
-
-        let (bvid, cid) = crate::bilibili::parse_rid("BV1BZbSzZEGT").expect("parse bvid");
-        let (audio_url, quality) =
-            crate::bilibili::audio_stream(&bvid, cid, None).expect("fetch bili audio_url");
-        let resp = crate::net::shared_agent()
-            .get(&audio_url)
-            .set("Referer", "https://www.bilibili.com/")
-            .set(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
-            )
-            .timeout(Duration::from_secs(30))
-            .call()
-            .expect("download bili m4s");
-        let mut data = Vec::new();
-        resp.into_reader()
-            .take(4 * 1024 * 1024)
-            .read_to_end(&mut data)
-            .expect("read m4s bytes");
-        assert!(data.len() > 512 * 1024, "m4s too small: {}", data.len());
-        println!("fetched real Bilibili m4s ({quality}): {} bytes", data.len());
-
-        let dir = std::env::temp_dir().join("rgmusic_bili_stream_test");
-        std::fs::create_dir_all(&dir).unwrap();
-        let part = dir.join("bili_test.part");
-        let dest = dir.join("bili_test.m4s");
-        let _ = std::fs::remove_file(&part);
-        let _ = std::fs::remove_file(&dest);
-
-        let shared = StreamingDownload::new(part.clone(), dest.clone());
-        let total_len = data.len() as u64;
-        shared.set_total(total_len);
-        shared.set_mp4(true);
-
-        let writer = std::thread::spawn({
-            let shared = Arc::clone(&shared);
-            let part = part.clone();
-            let dest = dest.clone();
-            move || {
-                let mut f = std::fs::File::create(&part).unwrap();
-                let mut written = 0u64;
-                for chunk in data.chunks(64 * 1024) {
-                    f.write_all(chunk).unwrap();
-                    written += chunk.len() as u64;
-                    shared.publish(written);
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                drop(f);
-                shared.finish(true, written);
-                let _ = std::fs::rename(&part, &dest);
-            }
-        });
-
-        let t0 = std::time::Instant::now();
-        let (ready_pre, done_pre, failed_pre) = shared.wait_prebuffer(128 * 1024);
-        assert!(!failed_pre);
-        println!(
-            "prebuffer reached in {:?}: ready={ready_pre}/{total_len}, done={done_pre}",
-            t0.elapsed()
-        );
-
-        let mut src = crate::symdec::SymphoniaSource::open_streaming(Arc::clone(&shared), 0)
-            .expect("open_streaming failed");
-        let first_batch: usize = src.by_ref().take(16_384).count();
-        let (ready_after_first, _, done_after_first, _) = shared.snapshot();
-        println!(
-            "✓ opened & decoded {first_batch} samples in {:?} while downloaded {ready_after_first}/{total_len} ({:.1}%), done={done_after_first}",
-            t0.elapsed(),
-            (ready_after_first as f64) * 100.0 / (total_len as f64),
-        );
-        assert_eq!(first_batch, 16_384);
-        assert!(
-            !done_after_first && ready_after_first < total_len / 2,
-            "streaming blocked until full download! ready={ready_after_first}/{total_len}, done={done_after_first}"
-        );
-
-        // 验证切歌时 cancel_readers 立即终止旧读取器，且切回时可打开新读取器继续解码
-        shared.cancel_readers();
-        let remaining_old: usize = src.by_ref().count();
-        drop(src);
-        let mut src2 = crate::symdec::SymphoniaSource::open_streaming(Arc::clone(&shared), 0)
-            .expect("reopen streaming after cancel_readers failed");
-        let reopened_samples: usize = src2.by_ref().take(4096).count();
-        assert_eq!(reopened_samples, 4096);
-        println!("✓ cancel_readers stopped old reader cleanly (drained {remaining_old} buffered) and reopened cleanly");
-        drop(src2);
-
-        writer.join().unwrap();
-        let _ = std::fs::remove_file(&part);
         let _ = std::fs::remove_file(&dest);
     }
 

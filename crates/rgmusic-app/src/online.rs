@@ -7,7 +7,6 @@ pub enum OnlineSource {
     Netease,
     Qq,
     Kugou,
-    Bilibili,
     Navidrome,
 }
 
@@ -17,7 +16,6 @@ impl OnlineSource {
             Self::Netease => "netease",
             Self::Qq => "qq",
             Self::Kugou => "kugou",
-            Self::Bilibili => "bilibili",
             Self::Navidrome => "navidrome",
         }
     }
@@ -27,7 +25,6 @@ impl OnlineSource {
             Self::Netease => "网易云",
             Self::Qq => "QQ 音乐",
             Self::Kugou => "酷狗",
-            Self::Bilibili => "B 站",
             Self::Navidrome => "Navidrome",
         }
     }
@@ -37,7 +34,6 @@ impl OnlineSource {
             Self::Netease => "网易",
             Self::Qq => "QQ",
             Self::Kugou => "酷狗",
-            Self::Bilibili => "B站",
             Self::Navidrome => "ND",
         }
     }
@@ -46,7 +42,6 @@ impl OnlineSource {
         match key {
             "qq" => Self::Qq,
             "kugou" => Self::Kugou,
-            "bilibili" => Self::Bilibili,
             "navidrome" => Self::Navidrome,
             _ => Self::Netease,
         }
@@ -190,7 +185,7 @@ fn nested_album(value: &Value) -> (String, String) {
 }
 
 pub fn parse_track(source: OnlineSource, value: &Value) -> Option<OnlineTrack> {
-    let id = text_at(value, &["id", "songmid", "hash", "rid", "bvid", "songId"]);
+    let id = text_at(value, &["id", "songmid", "hash", "rid", "songId"]);
     if id.is_empty() {
         return None;
     }

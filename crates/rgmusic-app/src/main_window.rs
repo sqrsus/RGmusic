@@ -326,7 +326,6 @@ pub struct MainWindow {
     nav_user: Entity<TextInput>,
     nav_pass: Entity<TextInput>,
     nav_query: Entity<TextInput>,
-    bili_input: Entity<TextInput>,
     source_status: String,
     downloads_loaded: bool,
     online_liked: HashSet<String>,
@@ -392,7 +391,6 @@ pub struct MainWindow {
     online_pid_input: Entity<TextInput>,
     folders: Vec<(i64, String)>,
     nd_albums: Vec<OnlineCard>,
-    bili_fav_folders: Vec<OnlineCard>,
     save_dir: String,
     cache_dir: String,
     cache_limit_gb: u32,
@@ -497,7 +495,6 @@ impl MainWindow {
         let nav_user = cx.new(|cx| TextInput::new("用户名", "", cx, |_, _, _| {}, |_, _, _| {}));
         let nav_pass = cx.new(|cx| TextInput::new("密码", "", cx, |_, _, _| {}, |_, _, _| {}));
         let nav_query = cx.new(|cx| TextInput::new("搜索 Navidrome 曲库", "", cx, |_, _, _| {}, |_, _, _| {}));
-        let bili_input = cx.new(|cx| TextInput::new("B 站视频 / 收藏夹 / UP 主链接", "", cx, |_, _, _| {}, |_, _, _| {}));
         let quick_search = cx.new(|cx| {
             let weak = weak_self.clone();
             TextInput::new(
@@ -770,7 +767,6 @@ impl MainWindow {
             nav_user,
             nav_pass,
             nav_query,
-            bili_input,
             source_status: String::new(),
             downloads_loaded: false,
             online_liked: HashSet::new(),
@@ -832,7 +828,6 @@ impl MainWindow {
             }),
             folders: Vec::new(),
             nd_albums: Vec::new(),
-            bili_fav_folders: Vec::new(),
             save_dir: String::new(),
             cache_dir: String::new(),
             cache_limit_gb: 2,
@@ -840,7 +835,7 @@ impl MainWindow {
             dsp_pitch_preserve: true,
             library_tools_open: false,
             custom_sources: Vec::new(),
-            source_url_input: cx.new(|cx| TextInput::new("音频直链或 B 站视频 URL", "", cx, |_, _, _| {}, |_, _, _| {})),
+            source_url_input: cx.new(|cx| TextInput::new("音频文件直链（http/https）", "", cx, |_, _, _| {}, |_, _, _| {})),
             source_title_input: cx.new(|cx| TextInput::new("可选标题", "", cx, |_, _, _| {}, |_, _, _| {})),
             _task: cx.spawn(async move |this, cx| {
                 MainWindow::poll_platform(this, cx, tray_rx, hotkey_rx, media_rx).await;
@@ -2737,7 +2732,7 @@ impl MainWindow {
             .unwrap_or("standard");
         let options: &[&str] = match source {
             OnlineSource::Qq => &["standard", "high", "lossless", "hires"],
-            OnlineSource::Bilibili | OnlineSource::Navidrome => &["standard"],
+            OnlineSource::Navidrome => &["standard"],
             _ => &["standard", "high", "lossless"],
         };
         let index = options.iter().position(|item| *item == current).unwrap_or(0);
@@ -5430,7 +5425,6 @@ impl MainWindow {
             OnlineSource::Netease,
             OnlineSource::Qq,
             OnlineSource::Kugou,
-            OnlineSource::Bilibili,
         ];
         let mut results: Vec<AnyElement> = Vec::new();
         for (index, track) in self.online_tracks.iter().enumerate() {
@@ -6002,29 +5996,6 @@ impl MainWindow {
                 ui::card(t)
                     .p(px(18.0))
                     .gap_3()
-                    .child(div().text_size(px(14.0)).text_color(t.text).child("B 站链接导入"))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(t.text_muted)
-                            .child("支持视频链接、收藏夹链接、UP 主空间链接；导入后进入在线曲库与播放列表。"),
-                    )
-                    .child(input_box(self.bili_input.clone().into_any_element()))
-                    .child(
-                        ui::button("bili-add", "导入 B 站内容", t, ui::ButtonKind::Primary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                let input = this.bili_input.read(cx).text().to_string();
-                                if let Some(core) = &this.core {
-                                    core.bilibili_add(input);
-                                }
-                                cx.notify();
-                            })),
-                    ),
-            )
-            .child(
-                ui::card(t)
-                    .p(px(18.0))
-                    .gap_3()
                     .child(div().text_size(px(14.0)).text_color(t.text).child("多平台扫码登录"))
                     .child(
                         div()
@@ -6049,11 +6020,6 @@ impl MainWindow {
                             })))
                             .child(ui::button("qr-login-kugou", "酷狗扫码", t, ui::ButtonKind::Secondary).on_click(cx.listener(|this, _, _, cx| {
                                 this.online_source = OnlineSource::Kugou;
-                                this.create_online_qr();
-                                cx.notify();
-                            })))
-                            .child(ui::button("qr-login-bili", "B 站扫码", t, ui::ButtonKind::Secondary).on_click(cx.listener(|this, _, _, cx| {
-                                this.online_source = OnlineSource::Bilibili;
                                 this.create_online_qr();
                                 cx.notify();
                             }))),

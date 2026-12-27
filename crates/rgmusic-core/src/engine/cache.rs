@@ -114,8 +114,6 @@ impl Engine {
             ("netease", Some(nid), _, _) => format!("net-{nid}-{q}"),
             ("qq", _, Some(qid), _) => format!("qq-{}-{q}", sanitize_seg(qid)),
             ("kugou", _, _, Some(kgid)) => format!("kug-{}-{q}", sanitize_seg(kgid)),
-            // B 站：qid 承载 "bvid-cid"，同一分P同一音质只缓存一份
-            ("bilibili", _, Some(qid), _) => format!("bili-{}-{q}", sanitize_seg(qid)),
             // Navidrome：qid 为歌曲 id（流地址里的 salt/token 每次都变，
             // 不能按 URL 哈希，否则永远不命中缓存）
             ("navidrome", _, Some(qid), _) => format!("nd-{}-{q}", sanitize_seg(qid)),
@@ -141,7 +139,6 @@ impl Engine {
             "netease" => "net",
             "qq" => "qq",
             "kugou" => "kug",
-            "bilibili" => "bili",
             "navidrome" => "nd",
             _ => return None,
         };
@@ -255,7 +252,7 @@ impl Engine {
         let prebuffer_bytes: u64 = if ext == "flac" || ext == "wav" {
             256 * 1024
         } else {
-            // B 站 DASH m4s / MP3 / AAC 等有损流：128KB 已有 5~16 秒音频，首包秒开播
+            // MP3 / AAC / fMP4 等有损压缩流：128KB 已有 5~16 秒音频，首包秒开播
             128 * 1024
         };
         let engine = Arc::clone(self);
@@ -614,14 +611,9 @@ fn download_inner(
         })
     } else {
         crate::net::with_retry(|| {
-            let mut req = crate::net::shared_agent()
+            let req = crate::net::shared_agent()
                 .get(url)
                 .timeout(Duration::from_secs(600));
-            if info.kind == "bilibili" {
-                req = req
-                    .set("Referer", "https://www.bilibili.com/")
-                    .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36");
-            }
             req.call()
         })
     }

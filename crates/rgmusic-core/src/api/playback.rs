@@ -59,7 +59,7 @@ fn track_info_from_meta(
 
 /// 预载"自然播完后的下一曲"：
 /// - 本地曲目（kind="track"）直接查库获取路径；
-/// - 已完整落盘缓存的在线曲目（netease/qq/kugou/bilibili/navidrome）自动命中本地缓存文件，
+/// - 已完整落盘缓存的在线曲目（netease/qq/kugou/navidrome）自动命中本地缓存文件，
 ///   主窗口在托盘 TrySuspend 挂起期间同样免唤醒、零网络开销无缝续播！
 /// - 未缓存的在线曲目仍传 None（由引擎返回空预载），自然播完时走唤醒前端取链编排路径。
 #[derive(serde::Deserialize)]
@@ -103,7 +103,7 @@ pub async fn engine_preload_next(
                                 meta.sample_rate / 1000,
                                 meta.bit_depth.max(16)
                             )
-                        } else if meta.bitrate > 0 {
+                        } else if meta.bitrate >= 1000 {
                             format!("{}kbps", meta.bitrate / 1000)
                         } else {
                             String::new()
@@ -125,7 +125,7 @@ pub async fn engine_preload_next(
                     } else {
                         None
                     };
-                    let qid = if matches!(kind, "qq" | "bilibili" | "navidrome") {
+                    let qid = if matches!(kind, "qq" | "navidrome") {
                         Some(oid.to_string())
                     } else {
                         None
@@ -174,7 +174,7 @@ pub async fn play_track(core: &std::sync::Arc<AppCore>, id: i64, request_id: u64
             meta.sample_rate / 1000,
             meta.bit_depth.max(16)
         )
-    } else if meta.bitrate > 0 {
+    } else if meta.bitrate >= 1000 {
         format!("{}kbps", meta.bitrate / 1000)
     } else {
         String::new()
@@ -308,7 +308,7 @@ pub async fn set_eq(
     Ok(())
 }
 
-/// 音频 DSP 高级开关：响度均衡（B 站实时分析 / ReplayGain）与倍速保持原调（WSOLA）
+/// 音频 DSP 高级开关：响度均衡（ReplayGain）与倍速保持原调（WSOLA）
 pub async fn set_audio_dsp(
     core: &std::sync::Arc<AppCore>,
     replay_gain: Option<bool>,

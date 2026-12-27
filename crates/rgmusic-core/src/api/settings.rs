@@ -415,8 +415,7 @@ pub async fn clear_cache(core: &std::sync::Arc<AppCore>) -> Result<u32, String> 
         db::clear_auto_lyrics_cache(&conn)
     };
     super::lyrics::clear_unmatched_local_cache();
-    let bili_n = crate::bilibili::clear_lyric_cache();
-    Ok(file_n.saturating_add(lyrics_n).saturating_add(bili_n))
+    Ok(file_n.saturating_add(lyrics_n))
 }
 
 /// 当前缓存占用（bytes）与文件数（含音频缓存与 cover-cache 远程封面缓存）

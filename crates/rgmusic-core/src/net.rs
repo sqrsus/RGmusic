@@ -1,7 +1,7 @@
 //! 网络层公共辅助（issue#8-2）：传输级错误识别、用户可读文案、重试与分场景代理策略。
 //!
 //! 路由策略：
-//! - 国内音源（网易云 / QQ / 酷狗 / B 站）：一律直连（`shared_agent()` / 模块直连 agent）。
+//! - 国内音源（网易云 / QQ / 酷狗）：一律直连（`shared_agent()` / 模块直连 agent）。
 //! - GitHub 软件更新（`call_proxy_then_direct`）：自动读取 OS 系统代理（Windows 注册表 /
 //!   macOS `scutil` / Linux GNOME·KDE·环境变量），优先走代理，代理不可用或未开代理时自动直连。
 //! - Navidrome 自建服（`call_direct_then_proxy`）：局域网/本机地址一律直连；公网地址优先直连，

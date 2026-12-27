@@ -467,3 +467,37 @@ RGmusic-gpui/
 - 自动更新补全：启动时按 `auto_update` 偏好执行 `auto_check_update`（走现有 `UpdateChecked` 更新弹窗链路；原 `update://available` EventBus 事件在 GPUI UI 侧无消费者，故不依赖该通道）。
 - 桌面歌词性能：按方案 A/B/C 关闭即销毁窗口、合并快照锁与去重、移除 40ms 样式线程与重复穿透同步；对应 §13 中“后台样式 watchdog 线程”描述已过时。
 - 仍保留未完成：低优先级项（自定义图片皮肤透明度、macOS / P8）与 Windows 真机验证项（Inno Setup 安装/卸载/升级、截图走查、纹理内存峰值、透明歌词窗控件手感）。
+
+---
+
+## 20. B 站音源整体下架与码率单位修正（2026-12-27）
+
+### 20.1 B 站功能整体裁剪（方案 A：物理删除）
+
+- 移除范围：
+  - 删除 `crates/rgmusic-core/src/bilibili/`（7 个文件）、`crates/rgmusic-core/src/api/bilibili.rs`（15 个公开 API）与 B 站专用的实时响度分析器 `crates/rgmusic-core/src/eq/leveler.rs`（`StreamLeveler`），`EqSource` 仅保留 ReplayGain 响度均衡。
+  - 前端移除 `OnlineSource::Bilibili`、在线页 B 站源切换与专属面板、B 站二维码登录按钮与轮询、B 站链接/收藏夹/UP 主空间导入卡、「B 站视频音源」文案及全部 `bilibili_*` 任务调用。
+  - `api/sources.rs` 自定义音源收敛为纯 HTTP/HTTPS 音频直链管理（`kind = "url"`），不再解析 B 站链接；`bili_cookies_opt` / `bili_cookies_req` 等凭据辅助函数一并删除。历史章节（§1~§19）中关于 B 站的描述仅作迁移过程记录，不代表当前能力。
+  - 保留通用 MP4 能力：`ftyp` 嗅探、`symdec`（symphonia MP4 直连解码）与非寻址流式 MP4 播放继续服务本地/在线 `.m4a` 等通用 MP4 文件。
+- 存量数据清理口径（首次启动幂等执行）：
+  - SQLite 迁移阶段（`db::migrate` 内 `purge_bilibili`，早于 `credentials::migrate_legacy`）在单事务中清理 `online_tracks` / `liked_online` / `playlist_tracks` 中 `kind = 'bilibili'` 的行、`sources` 中 `bili://` 及 `bilibili.com` / `b23.tv`（含子域名、剥离端口与 userinfo 精确匹配 host，不误伤 `notbilibili.com`）链接，以及 `settings` 表中残留的明文 `bili_sessdata` / `bili_buvid3` / `bili_nickname`。
+  - 被删除的数据先以 JSON 形式写入备份表 `bili_purge_backup(src_table, row_key, payload, backed_up_at, PRIMARY KEY(src_table, row_key))`（`INSERT OR IGNORE`），随后才执行 DELETE，便于事后找回；`settings.bili_purged_v1 = '1'` 保证清理只执行一次（失败不写标记、下次启动重试）。
+  - 系统凭据管理器（keyring）中的 `bili_sessdata` / `bili_buvid3` 在 `CoreService::init` 后台线程清理（`bili_keyring_purged` 标记，仅在删除成功时写入，DBus/凭据服务暂不可用则下次启动重试），不阻塞主线程。
+  - 磁盘缓存：引擎启动线程与后台线程无条件清除默认 `app_data/downloads` 及自定义 `cache_dir/downloads` 下所有 `bili-*` 缓存文件，以及临时目录中的 `rgmusic_bili_qr.log`；普通边下边播缓存白名单去掉 `bili-`。**用户音乐下载目录（`下载音乐` / `save_dir`）与已下载入库的本地文件一律不动。**
+  - `credentials.rs` 自动迁移 keyring 白名单 `KEYS` 同步去掉两个 B 站键，避免把 settings 残留值迁入系统凭据库。
+
+### 20.2 音乐文件码率显示 0kbps 根因与修复
+
+- 根因：`lofty 0.22` 的 `FileProperties::audio_bitrate()` / `overall_bitrate()` 返回单位是 **kbps**，而本项目数据库 `tracks.bitrate` 与 `TrackMeta.bitrate` 约定单位为 **bps**，界面四处 `quality_label` / `track_info` 统一按 `bitrate / 1000` 显示 `kbps`。此前把 kbps 数值原样入库（320 kbps 存成 `320`），显示时再除 1000 变成 `0` → **`0kbps`**。44.1 kHz / 16 bit 以上无损文件因优先命中采样率/位深分支而未暴露该问题。
+- 修复：
+  - 扫描入库（`library/metadata.rs`）统一将 lofty 返回值 `× 1000` 转成 bps；当 lofty 未给出码率且文件大小/时长有效时，按时长与体积估算 `size * 8 / duration` 兜底。
+  - 存量修正（`db::migrate` 内 `migrate_bitrate_units`）：把 `0 < bitrate < 10000` 的历史 kbps 值乘 1000 转为 bps（修正后均 ≥32000，天然幂等）；对 `bitrate = 0 AND size > 0 AND duration > 1.0` 的行按 `CAST(size * 8.0 / duration AS INTEGER)` 回填估算 bps。
+  - 显示防线：`rgmusic-core/src/api/playback.rs`（2 处）、`rgmusic-app/src/core_service.rs`、`rgmusic-app/src/demo.rs` 中 `meta.bitrate > 0` 收紧为 `meta.bitrate >= 1000`，任何异常小值都不会再拼出 `"0kbps"`（不足 1 kbps 时回退显示编码格式名）。
+
+### 20.3 验证基线
+
+- 单元测试：`rgmusic-core` **112 passed / 0 failed / 26 ignored**，`rgmusic-app` **25 passed / 0 failed**（合计 **137 passed**），新增 `purge_bilibili` 只执行一次+备份完整性/域名精确匹配测试、`migrate_bitrate_units` 幂等测试、合成 WAV/MP3 与 AAC 夹具码率 bps 断言测试。
+- 构建：Linux `cargo build -p rgmusic-app` 与 Windows `x86_64-pc-windows-gnu` check 均通过且 **0 warning**。
+- Xvfb 实机回归：P1~P5（demo 15+15+12+14+9=65 项）与 P5DB（非 demo SQLite 持久化 7 项）合计 **72/72 通过**。
+- B 站旧库清理专项 E2E（预置 B 站歌单/收藏/最近播放、`bili://` 与网页链接、普通链接对照、`notbilibili.com` 对照、settings 明文 B 站凭据、`bili-*` 与 `net-*` 缓存文件、下载目录内本地文件）：**9/9 断言全部通过**，备份表行数正确、普通链接与对照域名保留、下载目录文件未动，Sources 页截图确认无 B 站入口。
+- API 映射：`scripts/gen_p5_api_mapping.py` 重扫后 `P5-API-MAPPING.md` 合计 **182 个公开 API：UI 已接入 154 个，核心已映射 28 个**（原 197 个减少的 15 个即移除的 `bilibili.rs` API）。

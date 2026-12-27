@@ -122,9 +122,20 @@ pub fn parse_track(path: &Path, app_data: &Path) -> Option<NewTrack> {
         }
         let props = tagged.properties();
         duration = props.duration().as_secs_f64();
-        bitrate = props.audio_bitrate().map(|v| v as i64).unwrap_or(0);
+        // lofty 0.22 的 audio_bitrate()/overall_bitrate() 单位是 kbps（见 FileProperties 文档），
+        // 数据库与前端约定 bitrate 存 bps（消费端以 bitrate/1000 显示 kbps）。
+        bitrate = props
+            .audio_bitrate()
+            .or_else(|| props.overall_bitrate())
+            .map(|v| i64::from(v) * 1000)
+            .unwrap_or(0);
         sample_rate = props.sample_rate().map(|v| v as i64).unwrap_or(0);
         bit_depth = props.bit_depth().map(|v| v as i64).unwrap_or(0);
+    }
+
+    // 兜底：编码属性未给出码率（如无 VBR 头的 MP3 或封装信息不全）时按文件大小与时长估算
+    if bitrate == 0 && size > 0 && duration > 0.0 {
+        bitrate = ((size as f64 * 8.0) / duration).round() as i64;
     }
 
     // 无标签时回退到文件名解析
@@ -162,4 +173,54 @@ pub fn parse_track(path: &Path, app_data: &Path) -> Option<NewTrack> {
         size,
         mtime,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_track_stores_bitrate_in_bps_not_kbps() {
+        let dir = std::env::temp_dir().join(format!("rgmusic-br-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("tone.wav");
+        // 合成 2 秒 44.1kHz / 16bit / 立体声 PCM WAV：字节率 176400 B/s → 约 1411 kbps
+        let sample_rate: u32 = 44_100;
+        let channels: u16 = 2;
+        let bits: u16 = 16;
+        let data_len: u32 = sample_rate * u32::from(channels) * u32::from(bits / 8) * 2;
+        let byte_rate: u32 = sample_rate * u32::from(channels) * u32::from(bits / 8);
+        let mut bytes = Vec::with_capacity(44 + data_len as usize);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + data_len).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&channels.to_le_bytes());
+        bytes.extend_from_slice(&sample_rate.to_le_bytes());
+        bytes.extend_from_slice(&byte_rate.to_le_bytes());
+        bytes.extend_from_slice(&(channels * bits / 8).to_le_bytes());
+        bytes.extend_from_slice(&bits.to_le_bytes());
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&data_len.to_le_bytes());
+        bytes.resize(44 + data_len as usize, 0);
+        std::fs::write(&wav, bytes).unwrap();
+
+        let track = parse_track(&wav, &dir).expect("parse wav");
+        let _ = std::fs::remove_file(&wav);
+        assert_eq!(track.sample_rate, 44_100);
+        assert_eq!(track.bit_depth, 16);
+        assert!(track.duration > 1.9 && track.duration < 2.1, "duration={}", track.duration);
+        assert!(
+            (1_400_000..=1_420_000).contains(&track.bitrate),
+            "bitrate 应为 bps（约 1_411_000），实际 {}（若为 1411 说明 lofty kbps 未乘 1000）",
+            track.bitrate
+        );
+
+        // 仓库 AAC 夹具：lofty 返回 kbps，存库应为 bps
+        let m4a = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/silence-mono-aac.m4a"));
+        if let Some(mt) = parse_track(m4a, &dir) {
+            assert!(mt.bitrate >= 1_000, "m4a bitrate 应以 bps 存库，实际 {}", mt.bitrate);
+        }
+    }
 }

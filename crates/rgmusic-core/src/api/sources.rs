@@ -1,4 +1,4 @@
-//! 在线音源（URL 直链 / B 站视频）管理与播放
+//! 在线音源（URL 直链）管理与播放
 
 
 use crate::db;
@@ -41,46 +41,7 @@ pub async fn play_source(core: &std::sync::Arc<AppCore>, request_id: u64, id: i6
     }).await
 }
 
-/// 同步任务体：B 站源解析音频直链是阻塞网络调用
 fn play_source_task(core: &std::sync::Arc<AppCore>, request_id: u64, id: i64) -> Result<(), String> {
-    // B 站视频源（bili:// 存储链接 / 原始视频链接）：解析音频直链后走在线缓存播放
-    let bili_input = {
-        let conn = core.db.lock();
-        db::get_source(&conn, id)
-            .map(|item| item.url)
-            .filter(|u| crate::bilibili::looks_like_bili(u))
-    };
-    if let Some(url) = bili_input {
-        let cookies = crate::provider_auth::bili_cookies_opt();
-        if let Some((audio_url, info)) =
-            crate::bilibili::resolve_with_cookies(&url, cookies.as_ref())?
-        {
-            // 字幕与音频并行预取：开播时歌词缓存已就绪
-            if let Some(rid) = info.qid.clone() {
-                crate::bilibili::spawn_lyric_warmup(rid);
-            }
-            // 记录最近播放（rid 与我喜欢/播放列表条目一致：BVxxx-cid）
-            {
-                let conn = core.db.lock();
-                db::record_play_online(
-                    &conn,
-                    "bilibili",
-                    info.qid.as_deref().unwrap_or(url.as_str()),
-                    &info.title,
-                    &info.artist,
-                    &info.album,
-                    &info.cover,
-                    info.duration_ms as i64,
-                    "",
-                    false,
-                );
-            }
-            core
-                .recent_rev
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return core.engine.clone().play_url(request_id, audio_url, info);
-        }
-    }
     let item = {
         let conn = core.db.lock();
         db::get_source(&conn, id).ok_or_else(|| "音源不存在")?

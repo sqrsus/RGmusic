@@ -1,5 +1,5 @@
 //! Expanded online-source controls: multi-platform login, typed search,
-//! personal FM / user playlists / random playlists, B站 collections and Navidrome.
+//! personal FM / user playlists / random playlists, QQ/Kugou extras and Navidrome.
 
 use gpui::prelude::*;
 use gpui::{div, px, AnyElement, Context, SharedString};
@@ -274,77 +274,6 @@ impl MainWindow {
                     );
                 }
                 col = col.child(album_row);
-            }
-        }
-
-        // Bilibili collections
-        if source == OnlineSource::Bilibili {
-            let favs = self.bili_fav_folders.clone();
-            let input = self.bili_input.read(cx).text().trim().to_string();
-            col = col.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(
-                        ui::button("bili-fav-folders", "收藏夹", t, ui::ButtonKind::Ghost).on_click(
-                            cx.listener(|this, _, _, _| {
-                                if let Some(core) = &this.core {
-                                    core.bilibili_fav_folders();
-                                }
-                            }),
-                        ),
-                    )
-                    .child(
-                        ui::button("bili-video-info", "视频/空间详情", t, ui::ButtonKind::Ghost)
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                if input.is_empty() {
-                                    this.show_toast("请输入 BV 号或 B 站链接".into());
-                                    return;
-                                }
-                                if let Some(core) = &this.core {
-                                    core.bilibili_video_info(input.clone());
-                                    core.online_collection(
-                                        OnlineSource::Bilibili,
-                                        "bili_space",
-                                        input.clone(),
-                                        1,
-                                    );
-                                }
-                            })),
-                    ),
-            );
-            if !favs.is_empty() {
-                let mut fav_row = div().flex().items_center().flex_wrap().gap_1();
-                for fav in favs {
-                    let fid = fav.id.clone();
-                    let title = fav.title.clone();
-                    fav_row = fav_row.child(
-                        div()
-                            .id(SharedString::from(format!("bili-fav-{fid}")))
-                            .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .rounded_full()
-                            .bg(t.shade())
-                            .text_size(px(11.5))
-                            .text_color(t.text_secondary)
-                            .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
-                            .on_click(cx.listener(move |this, _, _, _| {
-                                if let Some(core) = &this.core {
-                                    core.online_collection(
-                                        OnlineSource::Bilibili,
-                                        "bili_fav",
-                                        fid.clone(),
-                                        1,
-                                    );
-                                }
-                            }))
-                            .child(title),
-                    );
-                }
-                col = col.child(fav_row);
             }
         }
 

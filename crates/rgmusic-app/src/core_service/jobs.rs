@@ -734,7 +734,6 @@ impl CoreService {
             OnlineSource::Netease => pollster::block_on(rgmusic_core::api::netease_status(&core)),
             OnlineSource::Qq => pollster::block_on(rgmusic_core::api::qq_status(&core)),
             OnlineSource::Kugou => pollster::block_on(rgmusic_core::api::kugou_status(&core)),
-            OnlineSource::Bilibili => pollster::block_on(rgmusic_core::api::bilibili_status(&core)),
             OnlineSource::Navidrome => Ok(serde_json::json!({ "connected": true })),
         });
     }
@@ -744,7 +743,6 @@ impl CoreService {
             OnlineSource::Netease => pollster::block_on(rgmusic_core::api::netease_logout(&core)),
             OnlineSource::Qq => pollster::block_on(rgmusic_core::api::qq_logout(&core)),
             OnlineSource::Kugou => pollster::block_on(rgmusic_core::api::kugou_logout(&core)),
-            OnlineSource::Bilibili => pollster::block_on(rgmusic_core::api::bilibili_logout(&core)),
             OnlineSource::Navidrome => Ok(()),
         }
         .map(|_| "已退出登录".to_string()));
@@ -886,8 +884,6 @@ impl CoreService {
             "artist" => format!("{} · 歌手曲目", source.label()),
             "album" => format!("{} · 专辑曲目", source.label()),
             "playlist" => format!("{} · 歌单曲目", source.label()),
-            "bili_space" => format!("B 站 · 空间投稿 ({id})"),
-            "bili_fav" => format!("B 站 · 收藏夹 ({id})"),
             _ => format!("{} · 详情", source.label()),
         };
         let kind = kind.to_string();
@@ -937,17 +933,6 @@ impl CoreService {
             (OnlineSource::Kugou, "playlist") => self.run_detail(source, title, move |core| {
                 pollster::block_on(rgmusic_core::api::kugou_playlist_tracks(&core, id))
             }),
-            (OnlineSource::Bilibili, "bili_space") => {
-                self.run_detail(source, title, move |_core| {
-                    pollster::block_on(rgmusic_core::api::bilibili_space(id.clone(), "".into()))
-                });
-            }
-            (OnlineSource::Bilibili, "bili_fav") => {
-                let id = match id.parse::<i64>() { Ok(v) => v, Err(e) => { self.report(Err(e.to_string()), false); return; } };
-                self.run_detail(source, title, move |_core| {
-                    pollster::block_on(rgmusic_core::api::bilibili_fav_list(id, page))
-                });
-            }
             _ => self.report(Err("当前音源不支持打开此详情".into()), false),
         }
     }
@@ -968,32 +953,6 @@ impl CoreService {
         self.run_unit(false, move |core| {
             pollster::block_on(rgmusic_core::api::netease_like(&core, id, like))?;
             Ok(if like { "已喜欢" } else { "已取消喜欢" }.into())
-        });
-    }
-
-    pub fn bilibili_space_more(&self, mid: String, order: String, pn: i64) {
-        self.run_detail(OnlineSource::Bilibili, "B 站 · 空间投稿".into(), move |_core| {
-            pollster::block_on(rgmusic_core::api::bilibili_space_more(mid.clone(), order.clone(), pn))
-        });
-    }
-
-    pub fn bilibili_fav_folders(&self) {
-        self.run_value("bili_fav_folders", None, |_core| {
-            pollster::block_on(rgmusic_core::api::bilibili_fav_folders())
-        });
-    }
-
-    pub fn bilibili_space_collection(&self, mid: String, id: i64, kind: String) {
-        self.run_detail(OnlineSource::Bilibili, "B 站 · 收藏合集".into(), move |_core| {
-            pollster::block_on(rgmusic_core::api::bilibili_space_collection(
-                mid.clone(), id, kind.clone(),
-            ))
-        });
-    }
-
-    pub fn bilibili_video_info(&self, input: String) {
-        self.run_value("bili_video_info", None, move |_core| {
-            pollster::block_on(rgmusic_core::api::bilibili_video_info(input.clone()))
         });
     }
 
