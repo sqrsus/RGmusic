@@ -30,6 +30,11 @@ pub(super) unsafe fn prune_dead_zones() {
         .retain(|&h, _| IsWindow(Some(HWND(h as *mut _))).as_bool());
 }
 
+/// 关闭任务栏歌词时清空副屏时钟区测量缓存（下次开启重新测量）
+pub(super) unsafe fn clear_cache() {
+    zone_cache().lock().clear();
+}
+
 static ZONE_WORKER_BUSY: AtomicBool = AtomicBool::new(false);
 
 /// 副屏任务栏右侧"时钟/通知区"的左边界（屏幕坐标）。

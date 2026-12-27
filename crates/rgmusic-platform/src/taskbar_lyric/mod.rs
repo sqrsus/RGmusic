@@ -328,6 +328,9 @@ unsafe fn apply_state() {
             let _ = KillTimer(Some(HWND(h as *mut _)), TIMER_ANCHOR);
         }
         destroy_all();
+        // 关闭时立即释放当前歌词的整包行列表与副屏区域测量缓存，避免常驻残留。
+        AUTO_LINES.lock().clear();
+        zone::clear_cache();
         return;
     }
     let h = CTL_HWND.load(Ordering::Acquire);

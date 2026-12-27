@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    div, px, rgba, Context, FocusHandle, Focusable, Render, Window,
+    div, px, rgba, Context, FocusHandle, Focusable, Render, SharedString, Window,
 };
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -75,12 +75,19 @@ fn save_geometry(geometry: LyricsGeometry) {
     }
 }
 
+/// All lyric text fields in one mutex so the writer and 100ms poll take a
+/// single lock and can diff every field without temporary String clones.
+#[derive(Default, Clone, PartialEq, Eq)]
+pub struct LyricsSnapshot {
+    pub text: String,
+    pub trans: String,
+    pub next: String,
+    pub title: String,
+}
+
 #[derive(Default)]
 pub struct DesktopLyricsShared {
-    text: Mutex<String>,
-    trans: Mutex<String>,
-    next: Mutex<String>,
-    title: Mutex<String>,
+    snapshot: Mutex<LyricsSnapshot>,
     locked: AtomicBool,
     visible: AtomicBool,
     hwnd: AtomicIsize,
@@ -127,10 +134,35 @@ impl DesktopLyricsShared {
     }
 
     pub fn update(&self, text: &str, trans: &str, next: &str, title: &str) {
-        *self.text.lock() = text.to_string();
-        *self.trans.lock() = trans.to_string();
-        *self.next.lock() = next.to_string();
-        *self.title.lock() = title.to_string();
+        let mut s = self.snapshot.lock();
+        if s.text == text && s.trans == trans && s.next == next && s.title == title {
+            return;
+        }
+        // Reuse existing String capacities instead of allocating four new ones.
+        s.text.clear();
+        s.text.push_str(text);
+        s.trans.clear();
+        s.trans.push_str(trans);
+        s.next.clear();
+        s.next.push_str(next);
+        s.title.clear();
+        s.title.push_str(title);
+    }
+
+    /// Release native window handles and idempotent X11 sync caches when the
+    /// desktop lyrics window is destroyed, so reopening always builds a fresh
+    /// GPUI window instead of keeping a hidden window alive.
+    pub fn reset_handle(&self) {
+        self.hwnd.store(0, Ordering::SeqCst);
+        self.visible.store(false, Ordering::SeqCst);
+        #[cfg(target_os = "linux")]
+        {
+            self.x11_conn.store(0, Ordering::SeqCst);
+            self.x11_xid.store(0, Ordering::SeqCst);
+            self.x11_synced_xid.store(0, Ordering::SeqCst);
+            self.x11_applied_visible.store(-1, Ordering::SeqCst);
+            self.x11_applied_lock.store(-1, Ordering::SeqCst);
+        }
     }
 
     pub fn set_hwnd(&self, hwnd: isize) {
@@ -191,22 +223,31 @@ impl DesktopLyricsShared {
     pub fn font_size(&self) -> u32 {
         self.font_size.load(Ordering::SeqCst)
     }
-    fn snapshot(&self) -> (String, String, String, String) {
-        (
-            self.text.lock().clone(),
-            self.trans.lock().clone(),
-            self.next.lock().clone(),
-            self.title.lock().clone(),
-        )
+    pub fn snapshot(&self) -> LyricsSnapshot {
+        self.snapshot.lock().clone()
+    }
+
+    /// Clone the four strings only when at least one field actually changed.
+    pub fn snapshot_if_changed(&self, last: &LyricsSnapshot) -> Option<LyricsSnapshot> {
+        let cur = self.snapshot.lock();
+        if cur.text == last.text
+            && cur.trans == last.trans
+            && cur.next == last.next
+            && cur.title == last.title
+        {
+            None
+        } else {
+            Some(cur.clone())
+        }
     }
 }
 
 pub struct DesktopLyricsView {
     shared: Arc<DesktopLyricsShared>,
-    text: String,
-    trans: String,
-    next: String,
-    title: String,
+    text: SharedString,
+    trans: SharedString,
+    next: SharedString,
+    title: SharedString,
     locked: bool,
     font_size: u32,
     focus_handle: FocusHandle,
@@ -248,49 +289,51 @@ impl DesktopLyricsView {
             width: initial.size.width.as_f32(),
             height: initial.size.height.as_f32(),
         });
-        let (text, trans, next, title) = shared.snapshot();
+        let initial_snapshot = shared.snapshot();
+        let initial_font = shared.font_size();
+        let initial_locked = shared.locked();
         let task = {
             let shared = shared.clone();
+            let initial_last_text = initial_snapshot.clone();
             cx.spawn(async move |this, cx| {
-                let mut last = (String::new(), String::new(), String::new(), String::new(), 0u32, false, true);
+                let mut last_text = initial_last_text;
+                let mut last_font = initial_font;
+                let mut last_locked = initial_locked;
+                let mut last_visible = true;
                 loop {
                     cx.background_executor()
                         .timer(Duration::from_millis(100))
                         .await;
-                    let snapshot = shared.snapshot();
+                    shared.sync_x11_overlay();
                     let font_size = shared.font_size();
                     let locked = shared.locked();
                     let visible = shared.visible();
-                    shared.sync_x11_overlay();
-                    if last.0 != snapshot.0
-                        || last.1 != snapshot.1
-                        || last.2 != snapshot.2
-                        || last.3 != snapshot.3
-                        || last.4 != font_size
-                        || last.5 != locked
-                        || last.6 != visible
-                    {
-                        last = (
-                            snapshot.0.clone(),
-                            snapshot.1.clone(),
-                            snapshot.2.clone(),
-                            snapshot.3.clone(),
-                            font_size,
-                            locked,
-                            visible,
-                        );
-                        let update = this.update(cx, |this, cx| {
-                            this.text = snapshot.0;
-                            this.trans = snapshot.1;
-                            this.next = snapshot.2;
-                            this.title = snapshot.3;
-                            this.font_size = font_size;
-                            this.locked = locked;
-                            cx.notify();
-                        });
-                        if update.is_err() {
-                            break;
+                    let changed_text = shared.snapshot_if_changed(&last_text);
+                    let changed_state = last_font != font_size
+                        || last_locked != locked
+                        || last_visible != visible;
+                    if changed_text.is_none() && !changed_state {
+                        continue;
+                    }
+                    if let Some(snapshot) = &changed_text {
+                        last_text = snapshot.clone();
+                    }
+                    last_font = font_size;
+                    last_locked = locked;
+                    last_visible = visible;
+                    let update = this.update(cx, |this, cx| {
+                        if let Some(snapshot) = changed_text {
+                            this.text = SharedString::from(snapshot.text.as_str());
+                            this.trans = SharedString::from(snapshot.trans.as_str());
+                            this.next = SharedString::from(snapshot.next.as_str());
+                            this.title = SharedString::from(snapshot.title.as_str());
                         }
+                        this.font_size = font_size;
+                        this.locked = locked;
+                        cx.notify();
+                    });
+                    if update.is_err() {
+                        break;
                     }
                 }
             })
@@ -304,19 +347,26 @@ impl DesktopLyricsView {
                 height: bounds.size.height.as_f32(),
             });
         });
-        let initial_locked = shared.locked();
         Self {
             shared,
-            text,
-            trans,
-            next,
-            title,
+            text: SharedString::from(initial_snapshot.text),
+            trans: SharedString::from(initial_snapshot.trans),
+            next: SharedString::from(initial_snapshot.next),
+            title: SharedString::from(initial_snapshot.title),
             locked: initial_locked,
-            font_size: 30,
+            font_size: initial_font,
             focus_handle,
             _task: task,
             _bounds_sub: bounds_sub,
         }
+    }
+}
+
+impl Drop for DesktopLyricsView {
+    fn drop(&mut self) {
+        // Any destruction path (close button, toggle, OS close) resets native
+        // handles so the main window always recreates a fresh window next time.
+        self.shared.reset_handle();
     }
 }
 
@@ -375,12 +425,15 @@ impl Render for DesktopLyricsView {
                 div()
                     .id("dlyrics-close")
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, window, cx| {
                         log::info!("[dlyrics] close button clicked");
                         this.shared.set_visible(false);
-                        this.shared.sync_x11_overlay();
                         #[cfg(windows)]
                         rgmusic_platform::win::show_window(hwnd, false);
+                        #[cfg(target_os = "linux")]
+                        this.shared.sync_x11_overlay();
+                        this.shared.reset_handle();
+                        window.remove_window();
                         cx.notify();
                     }))
                     .child("✕"),

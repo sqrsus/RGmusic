@@ -347,6 +347,12 @@ pub struct MainWindow {
     filter_cache: std::cell::RefCell<
         Option<(Nav, String, SortMode, u64, std::rc::Rc<Vec<usize>>)>,
     >,
+    /// Cached queue display rows, invalidated only when `data_rev` or `queue` changes.
+    /// Avoids O(queue_len * library_len) lookups and per-frame String allocations
+    /// while the queue overlay is open and the UI is otherwise idle.
+    queue_items_cache: std::cell::RefCell<
+        Option<(u64, Vec<i64>, std::rc::Rc<Vec<(i64, SharedString, String)>>)>,
+    >,
     last_db_shrink: Instant,
     custom_bg_img: Option<(String, Arc<Image>)>,
     /// Key of a custom wallpaper that failed to load: prevents `std::fs::read`
@@ -753,6 +759,7 @@ impl MainWindow {
             cover_cache: BoundedImageCache::new_entity(cx, 64 * 1024 * 1024, 800),
             data_rev: 0,
             filter_cache: std::cell::RefCell::new(None),
+            queue_items_cache: std::cell::RefCell::new(None),
             last_db_shrink: Instant::now(),
             custom_bg_img: None,
             custom_bg_failed_key: None,
@@ -815,7 +822,7 @@ impl MainWindow {
                 this.handle_hotkeys(hotkeys, cx);
                 this.handle_media(media, cx);
                 let dirty = this.tick();
-                if had_input || dirty || this.playing || this.sleep_menu_open || this.queue_open {
+                if had_input || dirty || this.playing {
                     cx.notify();
                 }
             });
@@ -2437,7 +2444,30 @@ impl MainWindow {
         }
     }
 
+    /// Destroy the desktop lyrics GPUI window and release its render resources,
+    /// instead of leaving a hidden window (and its ~24 MB surface + 2 threads)
+    /// resident for the whole process lifetime.
+    fn close_desktop_lyrics(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.desktop_handle.take() {
+            #[cfg(windows)]
+            let hwnd = self.desktop_lyrics.hwnd();
+            self.desktop_lyrics.set_visible(false);
+            #[cfg(windows)]
+            if hwnd != 0 {
+                rgmusic_platform::win::show_window(hwnd, false);
+            }
+            #[cfg(target_os = "linux")]
+            self.desktop_lyrics.sync_x11_overlay();
+            let _ = cx.update_window(handle.into(), |_, window, _| window.remove_window());
+        }
+        self.desktop_opening = false;
+        self.desktop_lyrics.reset_handle();
+    }
+
     fn toggle_desktop_lyrics(&mut self, cx: &mut Context<Self>) {
+        if self.desktop_lyrics.hwnd() == 0 {
+            self.desktop_handle = None;
+        }
         if self.desktop_opening {
             log::info!("[dlyrics] toggle ignored while opening");
             return;
@@ -2454,8 +2484,9 @@ impl MainWindow {
                 rgmusic_platform::win::configure_lyrics_window(hwnd, false);
                 self.show_toast("桌面歌词已解锁".into());
             } else if self.desktop_lyrics.visible() {
-                self.desktop_lyrics.set_visible(false);
-                rgmusic_platform::win::show_window(hwnd, false);
+                self.close_desktop_lyrics(cx);
+                cx.notify();
+                return;
             } else {
                 self.desktop_lyrics.set_locked(false);
                 rgmusic_platform::win::configure_lyrics_window(hwnd, false);
@@ -3019,6 +3050,31 @@ impl MainWindow {
                 cover: None,
             });
         }
+    }
+
+    fn queue_items(&self) -> std::rc::Rc<Vec<(i64, SharedString, String)>> {
+        if let Some((rev, queue, cached)) = self.queue_items_cache.borrow().as_ref() {
+            if *rev == self.data_rev && queue.as_slice() == self.queue.as_slice() {
+                return cached.clone();
+            }
+        }
+        let items: std::rc::Rc<Vec<(i64, SharedString, String)>> = std::rc::Rc::new(
+            self.queue
+                .iter()
+                .copied()
+                .map(|id| {
+                    self.data
+                        .tracks
+                        .iter()
+                        .find(|track| track.id == id)
+                        .map(|track| (id, track.title.clone(), track.duration_text()))
+                        .unwrap_or((id, SharedString::from("未知曲目"), "--:--".to_string()))
+                })
+                .collect(),
+        );
+        *self.queue_items_cache.borrow_mut() =
+            Some((self.data_rev, self.queue.clone(), items.clone()));
+        items
     }
 
     fn filtered_indices(&self) -> std::rc::Rc<Vec<usize>> {
@@ -8032,19 +8088,7 @@ impl MainWindow {
             );
         }
         if self.queue_open {
-            let items: Vec<(i64, SharedString, String)> = self
-                .queue
-                .iter()
-                .copied()
-                .map(|id| {
-                    self.data
-                        .tracks
-                        .iter()
-                        .find(|track| track.id == id)
-                        .map(|track| (id, track.title.clone(), track.duration_text()))
-                        .unwrap_or((id, SharedString::from("未知曲目"), "--:--".to_string()))
-                })
-                .collect();
+            let items = self.queue_items();
             let count = items.len();
             let list_h = (count.clamp(1, 10) as f32 * 34.0).max(40.0);
             let queue_body: AnyElement = if count == 0 {
