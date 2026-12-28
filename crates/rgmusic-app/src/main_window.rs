@@ -371,6 +371,12 @@ pub struct MainWindow {
     filter_cache: std::cell::RefCell<
         Option<(Nav, String, SortMode, u64, std::rc::Rc<Vec<usize>>)>,
     >,
+    library_tab: LibraryTab,
+    library_detail: Option<LibraryDetail>,
+    /// Grouped album/artist cards for the current library revision + query.
+    library_groups_cache: std::cell::RefCell<
+        Option<(u64, LibraryTab, String, std::rc::Rc<Vec<LibraryGroup>>)>,
+    >,
     /// Cached queue display rows, invalidated only when `data_rev` or `queue` changes.
     /// Avoids O(queue_len * library_len) lookups and per-frame String allocations
     /// while the queue overlay is open and the UI is otherwise idle.
@@ -471,6 +477,57 @@ enum SortMode {
     Title,
     Artist,
     Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraryTab {
+    Tracks,
+    Albums,
+    Artists,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LibraryGroupKind {
+    Album,
+    Artist,
+}
+
+#[derive(Debug, Clone)]
+struct LibraryDetail {
+    kind: LibraryGroupKind,
+    name: String,
+}
+
+#[derive(Debug, Clone)]
+struct LibraryGroup {
+    kind: LibraryGroupKind,
+    name: String,
+    subtitle: String,
+    cover: Option<String>,
+    count: usize,
+}
+
+fn track_in_library_group(track: &UiTrack, kind: LibraryGroupKind, name: &str) -> bool {
+    let name = name.trim();
+    match kind {
+        LibraryGroupKind::Album => {
+            let album = track.album.trim();
+            if name == "未知专辑" {
+                album.is_empty()
+            } else {
+                album.eq_ignore_ascii_case(name)
+            }
+        }
+        LibraryGroupKind::Artist => {
+            let artist = track.artist.trim();
+            let album_artist = track.album_artist.trim();
+            if name == "未知艺术家" {
+                artist.is_empty()
+            } else {
+                artist.eq_ignore_ascii_case(name) || album_artist.eq_ignore_ascii_case(name)
+            }
+        }
+    }
 }
 
 impl Focusable for MainWindow {
@@ -858,6 +915,9 @@ impl MainWindow {
             cover_trim_online: None,
             data_rev: 0,
             filter_cache: std::cell::RefCell::new(None),
+            library_tab: LibraryTab::Tracks,
+            library_detail: None,
+            library_groups_cache: std::cell::RefCell::new(None),
             queue_items_cache: std::cell::RefCell::new(None),
             last_db_shrink: Instant::now(),
             custom_bg_img: None,
@@ -2604,7 +2664,20 @@ impl MainWindow {
             .take()
             .filter(|(pid, _)| *pid == id)
             .map(|(_, pos)| pos);
-        if let Some(pos) = self.queue.iter().position(|qid| *qid == id) {
+        if self.library_detail.is_some() {
+            // Album/artist detail plays only the visible group, matching the
+            // original detail page's "play all" behaviour.
+            self.queue = self
+                .filtered_indices()
+                .iter()
+                .filter_map(|i| self.data.tracks.get(*i).filter(|t| !t.missing).map(|t| t.id))
+                .collect();
+            self.queue_pos = self
+                .queue
+                .iter()
+                .position(|qid| *qid == id)
+                .unwrap_or(0);
+        } else if let Some(pos) = self.queue.iter().position(|qid| *qid == id) {
             self.queue_pos = pos;
         } else {
             self.queue = self
@@ -3593,6 +3666,199 @@ impl MainWindow {
         items
     }
 
+    fn library_groups(&self) -> std::rc::Rc<Vec<LibraryGroup>> {
+        let tab = self.library_tab;
+        if tab == LibraryTab::Tracks {
+            return std::rc::Rc::new(Vec::new());
+        }
+        if let Some((rev, cached_tab, cached_query, groups)) =
+            self.library_groups_cache.borrow().as_ref()
+        {
+            if *rev == self.data_rev && *cached_tab == tab && cached_query == &self.query {
+                return groups.clone();
+            }
+        }
+        let mut groups = self.compute_library_groups(tab);
+        let query = self.query.trim().to_lowercase();
+        if !query.is_empty() {
+            groups.retain(|group| {
+                group.name.to_lowercase().contains(&query)
+                    || group.subtitle.to_lowercase().contains(&query)
+            });
+        }
+        let groups = std::rc::Rc::new(groups);
+        *self.library_groups_cache.borrow_mut() =
+            Some((self.data_rev, tab, self.query.clone(), groups.clone()));
+        groups
+    }
+
+    fn compute_library_groups(&self, tab: LibraryTab) -> Vec<LibraryGroup> {
+        use std::collections::{HashMap, HashSet};
+
+        let unknown = match tab {
+            LibraryTab::Albums => "未知专辑",
+            _ => "未知艺术家",
+        };
+        // key -> (display name, first artist, first cover, track count, distinct albums)
+        let mut map: HashMap<String, (String, String, Option<String>, usize, HashSet<String>)> =
+            HashMap::new();
+        let mut order: Vec<String> = Vec::new();
+        for track in &self.data.tracks {
+            let raw = match tab {
+                LibraryTab::Albums => track.album.trim(),
+                _ => track.artist.trim(),
+            };
+            let display = if raw.is_empty() {
+                unknown.to_string()
+            } else {
+                raw.to_string()
+            };
+            let key = display.to_lowercase();
+            let entry = map.entry(key.clone()).or_insert_with(|| {
+                order.push(key);
+                (display, String::new(), None, 0, HashSet::new())
+            });
+            if tab == LibraryTab::Albums
+                && entry.1.is_empty()
+                && !track.artist.trim().is_empty()
+            {
+                entry.1 = track.artist.trim().to_string();
+            }
+            if entry.2.is_none() && !track.cover.is_empty() {
+                entry.2 = Some(track.cover.clone());
+            }
+            entry.3 += 1;
+            if tab == LibraryTab::Artists && !track.album.trim().is_empty() {
+                entry.4.insert(track.album.trim().to_lowercase());
+            }
+        }
+        let kind = match tab {
+            LibraryTab::Albums => LibraryGroupKind::Album,
+            _ => LibraryGroupKind::Artist,
+        };
+        let mut groups: Vec<LibraryGroup> = order
+            .into_iter()
+            .filter_map(|key| {
+                let (name, artist, cover, count, albums) = map.remove(&key)?;
+                let subtitle = if tab == LibraryTab::Artists {
+                    if albums.is_empty() {
+                        format!("{count} 首")
+                    } else {
+                        format!("{} 张专辑 · {} 首", albums.len(), count)
+                    }
+                } else if artist.is_empty() {
+                    format!("{count} 首")
+                } else {
+                    format!("{artist} · {count} 首")
+                };
+                Some(LibraryGroup {
+                    kind,
+                    name,
+                    subtitle,
+                    cover,
+                    count,
+                })
+            })
+            .collect();
+        groups.sort_by_cached_key(|group| group.name.to_lowercase());
+        groups
+    }
+
+    fn invalidate_library_filter(&self) {
+        *self.filter_cache.borrow_mut() = None;
+    }
+
+    fn switch_library_tab(&mut self, tab: LibraryTab, cx: &mut Context<Self>) {
+        if self.library_tab == tab && self.library_detail.is_none() {
+            return;
+        }
+        self.library_tab = tab;
+        self.library_detail = None;
+        self.selection_mode = false;
+        self.selected.clear();
+        self.invalidate_library_filter();
+        cx.notify();
+    }
+
+    fn open_library_group(
+        &mut self,
+        kind: LibraryGroupKind,
+        name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.nav = Nav::Library;
+        self.library_detail = Some(LibraryDetail { kind, name });
+        self.selection_mode = false;
+        self.selected.clear();
+        self.query.clear();
+        self.search
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        self.invalidate_library_filter();
+        cx.notify();
+    }
+
+    fn close_library_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.library_detail = None;
+        self.selection_mode = false;
+        self.selected.clear();
+        self.query.clear();
+        self.search
+            .update(cx, |input, cx| input.set_text("", window, cx));
+        self.invalidate_library_filter();
+        cx.notify();
+    }
+
+    fn group_track_indices(&self, kind: LibraryGroupKind, name: &str) -> Vec<usize> {
+        self.data
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, track)| track_in_library_group(track, kind, name))
+            .map(|(index, _)| index)
+            .collect()
+    }
+
+    fn play_library_group(&mut self, kind: LibraryGroupKind, name: &str) {
+        let mut indices = self.group_track_indices(kind, name);
+        if kind == LibraryGroupKind::Album {
+            indices.sort_by(|a, b| {
+                let ta = &self.data.tracks[*a];
+                let tb = &self.data.tracks[*b];
+                let na = if ta.track_no > 0 { ta.track_no } else { i64::MAX };
+                let nb = if tb.track_no > 0 { tb.track_no } else { i64::MAX };
+                na.cmp(&nb).then_with(|| ta.title.cmp(&tb.title))
+            });
+        }
+        let Some(&first) = indices.first() else {
+            self.show_toast("该分组没有可播放曲目".into());
+            return;
+        };
+        self.queue = indices
+            .iter()
+            .filter_map(|index| self.data.tracks.get(*index).map(|track| track.id))
+            .collect();
+        self.queue_pos = 0;
+        self.rebuild_shuffle_order();
+        self.play_index(first);
+    }
+
+    fn play_visible_list(&mut self, shuffle: bool) {
+        let indices = self.filtered_indices();
+        let Some(&first) = indices.first() else {
+            self.show_toast("当前列表没有可播放曲目".into());
+            return;
+        };
+        self.shuffle = shuffle;
+        self.queue = indices
+            .iter()
+            .filter_map(|index| self.data.tracks.get(*index).map(|track| track.id))
+            .collect();
+        self.queue_pos = 0;
+        self.rebuild_shuffle_order();
+        self.play_index(first);
+    }
+
     fn filtered_indices(&self) -> std::rc::Rc<Vec<usize>> {
         // Compare fields in place: called on every render, so avoid cloning
         // `self.query` just to build a cache key.
@@ -3633,6 +3899,11 @@ impl MainWindow {
         }
 
         let q = self.query.trim().to_lowercase();
+        let detail = if self.nav == Nav::Library {
+            self.library_detail.as_ref()
+        } else {
+            None
+        };
         let playlist_match = match self.nav {
             Nav::Playlist(id) => self
                 .data
@@ -3668,7 +3939,12 @@ impl MainWindow {
                         .map(|m| m.contains(t.id))
                         .unwrap_or(true),
                 };
+                let detail_ok = match detail {
+                    Some(detail) => track_in_library_group(t, detail.kind, &detail.name),
+                    None => true,
+                };
                 nav_ok
+                    && detail_ok
                     && (q.is_empty()
                         || t.title.to_lowercase().contains(&q)
                         || t.artist.to_lowercase().contains(&q)
@@ -3682,6 +3958,45 @@ impl MainWindow {
                     .last_played
                     .cmp(&self.data.tracks[*a].last_played)
             });
+        }
+        if self.sort == SortMode::Default {
+            if let Some(detail) = detail {
+                match detail.kind {
+                    LibraryGroupKind::Album => {
+                        // Album detail should follow the on-disc track order.
+                        indices.sort_by(|a, b| {
+                            let ta = &self.data.tracks[*a];
+                            let tb = &self.data.tracks[*b];
+                            let na = if ta.track_no > 0 { ta.track_no } else { i64::MAX };
+                            let nb = if tb.track_no > 0 { tb.track_no } else { i64::MAX };
+                            na.cmp(&nb).then_with(|| ta.title.cmp(&tb.title))
+                        });
+                    }
+                    LibraryGroupKind::Artist => {
+                        // Artist detail groups tracks by album, then track order.
+                        indices.sort_by(|a, b| {
+                            let ta = &self.data.tracks[*a];
+                            let tb = &self.data.tracks[*b];
+                            ta.album
+                                .cmp(&tb.album)
+                                .then_with(|| {
+                                    let na = if ta.track_no > 0 {
+                                        ta.track_no
+                                    } else {
+                                        i64::MAX
+                                    };
+                                    let nb = if tb.track_no > 0 {
+                                        tb.track_no
+                                    } else {
+                                        i64::MAX
+                                    };
+                                    na.cmp(&nb)
+                                })
+                                .then_with(|| ta.title.cmp(&tb.title))
+                        });
+                    }
+                }
+            }
         }
         match self.sort {
             SortMode::Default => {}
@@ -3732,6 +4047,8 @@ impl MainWindow {
         cx.notify();
     }
     fn on_settings(&mut self, _: &OpenSettings, _window: &mut Window, cx: &mut Context<Self>) {
+        self.library_detail = None;
+        self.invalidate_library_filter();
         self.nav = Nav::Settings;
         if let Some(core) = &self.core {
             core.cache_stats();
@@ -4050,7 +4367,11 @@ impl MainWindow {
                             this.nav = Nav::Online;
                             this.select_online_source(src);
                         }
-                        None => this.nav = nav,
+                        None => {
+                            this.library_detail = None;
+                            this.invalidate_library_filter();
+                            this.nav = nav;
+                        }
                     }
                     this.context_menu = None;
                     cx.notify();
@@ -4109,7 +4430,11 @@ impl MainWindow {
                             this.nav = Nav::Online;
                             this.select_online_source(src);
                         }
-                        None => this.nav = nav,
+                        None => {
+                            this.library_detail = None;
+                            this.invalidate_library_filter();
+                            this.nav = nav;
+                        }
                     }
                     this.context_menu = None;
                     cx.notify();
@@ -4631,7 +4956,183 @@ impl MainWindow {
         sidebar.child(bottom).into_any_element()
     }
 
+    fn library_tab_chip(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        tab: LibraryTab,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let selected = self.library_tab == tab && self.library_detail.is_none();
+        div()
+            .id(id)
+            .h(px(30.0))
+            .px(px(14.0))
+            .rounded_full()
+            .flex()
+            .items_center()
+            .bg(if selected { t.accent_weak() } else { t.shade() })
+            .border_1()
+            .border_color(if selected { t.accent_soft } else { t.border })
+            .text_size(px(12.0))
+            .font_weight(if selected {
+                FontWeight::SEMIBOLD
+            } else {
+                FontWeight::NORMAL
+            })
+            .text_color(if selected { t.accent_strong() } else { t.text_secondary })
+            .cursor_pointer()
+            .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.switch_library_tab(tab, cx);
+            }))
+            .child(label)
+            .into_any_element()
+    }
+
+    fn render_library_search_box(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        div()
+            .h(px(32.0))
+            .w(px(230.0))
+            .min_w(px(150.0))
+            .rounded_full()
+            .bg(t.shade())
+            .border_1()
+            .border_color(t.border)
+            .pl(px(10.0))
+            .pr(px(8.0))
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(icon_svg("search", 13.0, t.text_muted))
+            .child(div().flex_1().min_w(px(0.0)).child(self.search.clone()))
+            .when(!self.query.is_empty(), |s| {
+                s.child(
+                    div()
+                        .id("lib-search-clear")
+                        .size(px(20.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .text_color(t.text_muted)
+                        .cursor_pointer()
+                        .hover(|h| h.bg(t.shade_strong()).text_color(t.text))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.search.update(cx, |input, cx| {
+                                input.set_text("", window, cx);
+                            });
+                            cx.notify();
+                        }))
+                        .child(icon_svg("x", 12.0, t.text_muted)),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_library_detail_header(
+        &self,
+        detail: &LibraryDetail,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let filtered = self.filtered_indices();
+        let count = filtered.len();
+        let total_ms: u64 = filtered
+            .iter()
+            .map(|index| self.data.tracks[*index].duration_ms)
+            .sum();
+        let minutes = total_ms / 60_000;
+        let subtitle = if minutes >= 1 {
+            format!("{count} 首  ·  共 {minutes} 分钟")
+        } else {
+            format!("{count} 首")
+        };
+        let (icon, label) = match detail.kind {
+            LibraryGroupKind::Album => ("disc-3", "专辑"),
+            LibraryGroupKind::Artist => ("users", "艺术家"),
+        };
+        let t_name = detail.name.clone();
+        div()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_end()
+                    .justify_between()
+                    .child(with_window_drag(
+                        div()
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_muted)
+                                    .child(icon_svg(icon, 12.0, t.accent))
+                                    .child(label),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_baseline()
+                                    .gap(px(12.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(28.0))
+                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_color(t.text)
+                                            .child(t_name),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(t.text_secondary)
+                                            .child(subtitle),
+                                    ),
+                            ),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                ui::button("lib-detail-back", "返回资料库", t, ui::ButtonKind::Ghost)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.close_library_detail(window, cx);
+                                    })),
+                            )
+                            .child(
+                                ui::button("lib-detail-play", "播放全部", t, ui::ButtonKind::Primary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.play_visible_list(false);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                ui::button("lib-detail-shuffle", "随机播放", t, ui::ButtonKind::Secondary)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.play_visible_list(true);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn render_library_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(detail) = &self.library_detail {
+            return self.render_library_detail_header(detail, cx);
+        }
         let t = self.theme;
         let filtered = self.filtered_indices();
         let count = filtered.len();
@@ -4653,10 +5154,27 @@ impl MainWindow {
             ),
             _ => ("library", "你的全部音乐".to_string(), "资料库".to_string()),
         };
-        let subtitle = if minutes >= 1 {
-            format!("{count} 首  ·  共 {minutes} 分钟")
+        let library_tab = if self.nav == Nav::Library {
+            self.library_tab
         } else {
-            format!("{count} 首")
+            LibraryTab::Tracks
+        };
+        let subtitle = match library_tab {
+            LibraryTab::Albums => {
+                let groups = self.library_groups();
+                format!("{} 张专辑 · {count} 首", groups.len())
+            }
+            LibraryTab::Artists => {
+                let groups = self.library_groups();
+                format!("{} 位艺术家 · {count} 首", groups.len())
+            }
+            LibraryTab::Tracks => {
+                if minutes >= 1 {
+                    format!("{count} 首  ·  共 {minutes} 分钟")
+                } else {
+                    format!("{count} 首")
+                }
+            }
         };
         let scan = self.scan;
         let selection_mode = self.selection_mode;
@@ -4759,6 +5277,33 @@ impl MainWindow {
                             ),
                     ),
             )
+            .when(self.nav == Nav::Library, |this| {
+                this.child(
+                    div()
+                        .mt(px(12.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(self.library_tab_chip(
+                            "lib-tab-tracks",
+                            "歌曲",
+                            LibraryTab::Tracks,
+                            cx,
+                        ))
+                        .child(self.library_tab_chip(
+                            "lib-tab-albums",
+                            "专辑",
+                            LibraryTab::Albums,
+                            cx,
+                        ))
+                        .child(self.library_tab_chip(
+                            "lib-tab-artists",
+                            "艺术家",
+                            LibraryTab::Artists,
+                            cx,
+                        )),
+                )
+            })
             .when(scan.is_some(), move |this| {
                 let scan = scan.unwrap();
                 let pct = if scan.total == 0 {
@@ -4886,7 +5431,9 @@ impl MainWindow {
                             .cursor_pointer()
                             .hover(|s| s.opacity(0.92))
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(index) = first_index {
+                                if this.library_tab != LibraryTab::Tracks {
+                                    this.play_visible_list(false);
+                                } else if let Some(index) = first_index {
                                     this.play_index(index);
                                 } else {
                                     this.show_toast("当前列表没有可播放曲目".into());
@@ -4918,100 +5465,81 @@ impl MainWindow {
                             .child(icon_svg("shuffle", 13.0, t.text))
                             .child("随机"),
                     )
-                    .child(
-                        div()
-                            .id("lib-select")
-                            .h(px(32.0))
-                            .px(px(12.0))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .bg(if selection_mode { t.accent_weak() } else { t.shade() })
-                            .border_1()
-                            .border_color(t.border)
-                            .text_color(if selection_mode { t.accent_strong() } else { t.text_secondary })
-                            .text_size(px(12.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.selection_mode = !this.selection_mode;
-                                if !this.selection_mode {
-                                    this.selected.clear();
-                                }
-                                cx.notify();
-                            }))
-                            .child(icon_svg("list-checks", 13.0, if selection_mode { t.accent_strong() } else { t.text_secondary }))
-                            .child(if selection_mode { "完成" } else { "批量管理" }),
-                    )
-                    .child(div().w(px(1.0)).h(px(14.0)).mx(px(4.0)).bg(t.border))
-                    .child(div().mr(px(2.0)).text_size(px(11.0)).text_color(t.text_muted).child("排序"))
-                    .children(
-                        [
-                            (SortMode::Default, "默认", "lib-sort-def"),
-                            (SortMode::Title, "标题", "lib-sort-title"),
-                            (SortMode::Artist, "歌手", "lib-sort-artist"),
-                            (SortMode::Duration, "时长", "lib-sort-dur"),
-                        ]
-                        .into_iter()
-                        .map(|(mode, label, id)| {
-                            let selected = self.sort == mode;
+                    .when(self.nav != Nav::Library || library_tab == LibraryTab::Tracks, |s| {
+                        s.child(
                             div()
-                                .id(id)
-                                .px(px(9.0))
-                                .py(px(4.0))
+                                .id("lib-select")
+                                .h(px(32.0))
+                                .px(px(12.0))
                                 .rounded_full()
-                                .text_size(px(11.5))
-                                .bg(if selected { t.accent_weak() } else { rgba(0x00000000) })
-                                .text_color(if selected { t.accent_strong() } else { t.text_secondary })
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .bg(if selection_mode { t.accent_weak() } else { t.shade() })
+                                .border_1()
+                                .border_color(t.border)
+                                .text_color(if selection_mode { t.accent_strong() } else { t.text_secondary })
+                                .text_size(px(12.0))
                                 .cursor_pointer()
-                                .hover(|s| s.bg(t.shade_hover()))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    this.sort = mode;
+                                .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.selection_mode = !this.selection_mode;
+                                    if !this.selection_mode {
+                                        this.selected.clear();
+                                    }
                                     cx.notify();
                                 }))
-                                .child(label)
-                        }),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        div()
-                            .h(px(32.0))
-                            .w(px(230.0))
-                            .min_w(px(150.0))
-                            .rounded_full()
-                            .bg(t.shade())
-                            .border_1()
-                            .border_color(t.border)
-                            .pl(px(10.0))
-                            .pr(px(8.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(icon_svg("search", 13.0, t.text_muted))
-                            .child(div().flex_1().min_w(px(0.0)).child(self.search.clone()))
-                            .when(!self.query.is_empty(), |s| {
-                                s.child(
+                                .child(icon_svg("list-checks", 13.0, if selection_mode { t.accent_strong() } else { t.text_secondary }))
+                                .child(if selection_mode { "完成" } else { "批量管理" }),
+                        )
+                    })
+                    .when(self.nav != Nav::Library || library_tab == LibraryTab::Tracks, |s| {
+                        s.child(div().w(px(1.0)).h(px(14.0)).mx(px(4.0)).bg(t.border))
+                            .child(
+                                div()
+                                    .mr(px(2.0))
+                                    .text_size(px(11.0))
+                                    .text_color(t.text_muted)
+                                    .child("排序"),
+                            )
+                            .children(
+                                [
+                                    (SortMode::Default, "默认", "lib-sort-def"),
+                                    (SortMode::Title, "标题", "lib-sort-title"),
+                                    (SortMode::Artist, "歌手", "lib-sort-artist"),
+                                    (SortMode::Duration, "时长", "lib-sort-dur"),
+                                ]
+                                .into_iter()
+                                .map(|(mode, label, id)| {
+                                    let selected = self.sort == mode;
                                     div()
-                                        .id("lib-search-clear")
-                                        .size(px(20.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
+                                        .id(id)
+                                        .px(px(9.0))
+                                        .py(px(4.0))
                                         .rounded_full()
-                                        .text_color(t.text_muted)
+                                        .text_size(px(11.5))
+                                        .bg(if selected {
+                                            t.accent_weak()
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .text_color(if selected {
+                                            t.accent_strong()
+                                        } else {
+                                            t.text_secondary
+                                        })
                                         .cursor_pointer()
-                                        .hover(|h| h.bg(t.shade_strong()).text_color(t.text))
-                                        .on_click(cx.listener(|this, _, window, cx| {
-                                            this.search.update(cx, |input, cx| {
-                                                input.set_text("", window, cx);
-                                            });
+                                        .hover(|s| s.bg(t.shade_hover()))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            this.sort = mode;
                                             cx.notify();
                                         }))
-                                        .child(icon_svg("x", 12.0, t.text_muted)),
-                                )
-                            }),
-                    ),
+                                        .child(label)
+                                }),
+                            )
+                    })
+                    .child(div().flex_1())
+                    .child(self.render_library_search_box(cx)),
             )
             .into_any_element()
     }
@@ -5022,7 +5550,7 @@ impl MainWindow {
             .flex()
             .items_center()
             .w_full()
-            .h(px(36.0))
+            .h(px(40.0))
             .px(px(24.0))
             .flex_shrink_0()
             .border_b_1()
@@ -5056,13 +5584,17 @@ impl MainWindow {
         let cover_path = (!track.cover.is_empty() && std::path::Path::new(&track.cover).is_file())
             .then(|| PathBuf::from(&track.cover));
         let quality_color = if is_current { t.accent_strong() } else { t.text_muted };
+        let artist_name = track.artist.to_string();
+        let album_name = track.album.to_string();
+        let group_key = SharedString::from(format!("track-row-{track_index}"));
         div()
             .id(SharedString::from(row_id))
+            .group(group_key.clone())
             .relative()
             .w_full()
             .flex()
             .items_center()
-            .h(px(52.0))
+            .h(px(64.0))
             .px(px(24.0))
             .border_b_1()
             .border_color(t.border)
@@ -5094,19 +5626,71 @@ impl MainWindow {
             }))
             .child(
                 div()
+                    .relative()
                     .w(px(40.0))
+                    .h_full()
                     .flex()
+                    .items_center()
                     .justify_center()
-                    .text_size(px(11.5))
-                    .text_color(if is_current { t.accent } else { t.text_muted })
-                    .child(if self.selection_mode {
-                        if is_selected { "✓".to_string() } else { "○".to_string() }
-                    } else if playing {
-                        "❚❚".to_string()
-                    } else if is_current {
-                        "▶".to_string()
-                    } else {
-                        format!("{:02}", index + 1)
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(if is_current { t.accent } else { t.text_muted })
+                            .when(!self.selection_mode, |s| {
+                                s.group_hover(group_key.clone(), |s| s.opacity(0.0))
+                            })
+                            .child(if self.selection_mode {
+                                if is_selected { "✓".to_string() } else { "○".to_string() }
+                            } else if playing {
+                                "❚❚".to_string()
+                            } else if is_current {
+                                "▶".to_string()
+                            } else {
+                                format!("{:02}", index + 1)
+                            }),
+                    )
+                    .when(!self.selection_mode, |s| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .opacity(0.0)
+                                .group_hover(group_key.clone(), |s| s.opacity(1.0))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "row-play-{track_index}"
+                                        )))
+                                        .size(px(26.0))
+                                        .rounded_full()
+                                        .bg(t.accent)
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .occlude()
+                                        .cursor_pointer()
+                                        .hover(|s| s.opacity(0.9))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if this.current == Some(track_index) {
+                                                this.toggle_play();
+                                            } else {
+                                                this.play_index(track_index);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(icon_svg(
+                                            if playing { "pause-fill" } else { "play-fill" },
+                                            12.0,
+                                            t.accent_text,
+                                        )),
+                                ),
+                        )
                     }),
             )
             .child(
@@ -5119,22 +5703,22 @@ impl MainWindow {
                     .pr(px(12.0))
                     .child(if let Some(path) = cover_path.clone() {
                         div()
-                            .size(px(34.0))
+                            .size(px(44.0))
                             .flex_shrink_0()
-                            .rounded(px(8.0))
+                            .rounded(px(10.0))
                             .overflow_hidden()
-                            .child(img(cover_thumb_path(&path)).size(px(34.0)).image_cache(&self.cover_cache).object_fit(ObjectFit::Cover))
+                            .child(img(cover_thumb_path(&path)).size(px(44.0)).image_cache(&self.cover_cache).object_fit(ObjectFit::Cover))
                             .into_any_element()
                     } else {
                         div()
-                            .size(px(34.0))
+                            .size(px(44.0))
                             .flex_shrink_0()
-                            .rounded(px(8.0))
+                            .rounded(px(10.0))
                             .bg(t.accent_weak())
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(icon_svg("music-4", 14.0, t.accent))
+                            .child(icon_svg("music-4", 16.0, t.accent))
                             .into_any_element()
                     })
                     .child(
@@ -5146,7 +5730,7 @@ impl MainWindow {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(13.5))
                                     .when(is_current, |s| s.font_weight(FontWeight::SEMIBOLD))
                                     .text_color(title_color)
                                     .truncate()
@@ -5154,27 +5738,55 @@ impl MainWindow {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.5))
+                                    .id(SharedString::from(format!(
+                                        "row-artist-{track_index}"
+                                    )))
+                                    .text_size(px(12.0))
                                     .text_color(t.text_muted)
                                     .truncate()
+                                    .cursor_pointer()
+                                    .hover(|s| s.text_color(t.accent_strong()))
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_library_group(
+                                                LibraryGroupKind::Artist,
+                                                artist_name.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                    ))
                                     .child(track.artist.clone()),
                             ),
                     ),
             )
             .child(
                 div()
+                    .id(SharedString::from(format!("row-album-{track_index}")))
                     .w(px(180.0))
                     .pr(px(12.0))
-                    .text_size(px(12.0))
+                    .text_size(px(12.5))
                     .text_color(t.text_secondary)
                     .truncate()
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(t.accent_strong()))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.open_library_group(
+                            LibraryGroupKind::Album,
+                            album_name.clone(),
+                            window,
+                            cx,
+                        );
+                    }))
                     .child(track.album.clone()),
             )
             .child(
                 div()
                     .w(px(100.0))
                     .pr(px(10.0))
-                    .text_size(px(11.0))
+                    .text_size(px(11.5))
                     .text_color(quality_color)
                     .truncate()
                     .child(track.quality.clone()),
@@ -5182,7 +5794,7 @@ impl MainWindow {
             .child(
                 div()
                     .w(px(64.0))
-                    .text_size(px(12.0))
+                    .text_size(px(12.5))
                     .text_align(gpui::TextAlign::Right)
                     .text_color(t.text_muted)
                     .child(track.duration_text()),
@@ -5246,11 +5858,226 @@ impl MainWindow {
             .into_any_element()
     }
 
-    fn render_library(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_library_grid(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let groups = self.library_groups();
+        if groups.is_empty() {
+            let (icon, hint) = match self.library_tab {
+                LibraryTab::Albums => ("disc-3", "没有匹配的专辑"),
+                _ => ("users", "没有匹配的艺术家"),
+            };
+            return div()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_h(px(0.0))
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(icon_svg(icon, 30.0, t.text_muted))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(t.text_secondary)
+                        .child(hint),
+                )
+                .into_any_element();
+        }
+
+        let viewport_w = window.viewport_size().width.as_f32();
+        let sidebar_w = if self.sidebar_open { 236.0 } else { 68.0 };
+        // outer content padding (24px each side) + grid padding (16px each side)
+        let usable = (viewport_w - sidebar_w - 80.0).max(320.0);
+        let cols = ((usable / 190.0).floor() as usize).clamp(2, 6);
+        let gap = 16.0f32;
+        let card_w = ((usable - gap * (cols.saturating_sub(1)) as f32) / cols as f32)
+            .floor()
+            .max(140.0);
+        let row_h = card_w + 54.0;
+        let row_count = groups.len().div_ceil(cols);
+        let row_groups = groups.clone();
+        let cols_f = cols;
+        let card_w_f = card_w;
+
+        div()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h(px(0.0))
+            .px(px(16.0))
+            .py(px(12.0))
+            .child(
+                uniform_list(
+                    "library-grid",
+                    row_count,
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                        range
+                            .map(|row| {
+                                let mut line = div()
+                                    .flex()
+                                    .w_full()
+                                    .gap(px(gap))
+                                    .h(px(row_h));
+                                for col in 0..cols_f {
+                                    let index = row * cols_f + col;
+                                    if let Some(group) = row_groups.get(index) {
+                                        line = line.child(this.render_library_group_card(
+                                            group, card_w_f, cx,
+                                        ));
+                                    } else {
+                                        line = line.child(div().w(px(card_w_f)));
+                                    }
+                                }
+                                line.into_any_element()
+                            })
+                            .collect::<Vec<_>>()
+                    }),
+                )
+                .flex_1()
+                .min_h(px(0.0)),
+            )
+            .into_any_element()
+    }
+
+    fn render_library_group_card(
+        &self,
+        group: &LibraryGroup,
+        width: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let t = self.theme;
+        let kind = group.kind;
+        let name = group.name.clone();
+        let subtitle = group.subtitle.clone();
+        let count = group.count;
+        let cover = group
+            .cover
+            .as_ref()
+            .filter(|path| !path.is_empty() && std::path::Path::new(path).is_file())
+            .map(PathBuf::from);
+        let inner = (width - 16.0).max(80.0);
+        let group_key = SharedString::from(format!(
+            "lib-group-{}-{}",
+            if kind == LibraryGroupKind::Album {
+                "a"
+            } else {
+                "r"
+            },
+            name
+        ));
+        let is_artist = kind == LibraryGroupKind::Artist;
+        let play_name = name.clone();
+        let click_name = name.clone();
+
+        div()
+            .id(SharedString::from(format!("lib-card-{group_key}")))
+            .group(group_key.clone())
+            .w(px(width))
+            .flex()
+            .flex_col()
+            .rounded(px(16.0))
+            .p(px(8.0))
+            .cursor_pointer()
+            .hover(|s| s.bg(t.shade_hover()))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.open_library_group(kind, click_name.clone(), window, cx);
+            }))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .h(px(inner))
+                    .rounded(if is_artist { px(inner / 2.0) } else { px(18.0) })
+                    .overflow_hidden()
+                    .bg(t.accent_soft)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(if let Some(path) = cover {
+                        img(cover_thumb_path(&path))
+                            .size_full()
+                            .image_cache(&self.cover_cache)
+                            .object_fit(ObjectFit::Cover)
+                            .into_any_element()
+                    } else {
+                        icon_svg(if is_artist { "users" } else { "disc-3" }, 34.0, t.accent)
+                    })
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "card-play-{}",
+                                group_key
+                            )))
+                            .absolute()
+                            .right(px(8.0))
+                            .bottom(px(8.0))
+                            .size(px(32.0))
+                            .rounded_full()
+                            .bg(t.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.0)
+                            .group_hover(group_key.clone(), |s| s.opacity(1.0))
+                            .occlude()
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.play_library_group(kind, &play_name);
+                                cx.notify();
+                            }))
+                            .child(icon_svg("play-fill", 14.0, t.accent_text)),
+                    )
+                    .when(kind == LibraryGroupKind::Album, |s| {
+                        s.child(
+                            div()
+                                .absolute()
+                                .left(px(8.0))
+                                .top(px(8.0))
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .bg(rgba(0x00000088))
+                                .text_size(px(10.0))
+                                .text_color(rgba(0xffffffdd))
+                                .child(format!("{count} 首")),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .mt(px(8.0))
+                    .w_full()
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(t.text)
+                    .truncate()
+                    .group_hover(group_key.clone(), |s| s.text_color(t.accent_strong()))
+                    .child(name),
+            )
+            .child(
+                div()
+                    .mt(px(2.0))
+                    .w_full()
+                    .text_size(px(11.5))
+                    .text_color(t.text_muted)
+                    .truncate()
+                    .child(subtitle),
+            )
+            .into_any_element()
+    }
+
+    fn render_library(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let show_grid = self.nav == Nav::Library
+            && self.library_detail.is_none()
+            && self.library_tab != LibraryTab::Tracks;
         let indices = self.filtered_indices();
         let count = indices.len();
-        let list_body: AnyElement = if count == 0 {
+        let list_body: AnyElement = if show_grid {
+            self.render_library_grid(window, cx)
+        } else if count == 0 {
             div()
                 .flex()
                 .flex_col()
@@ -5314,7 +6141,9 @@ impl MainWindow {
                             .rounded(px(24.0))
                             .bg(t.card_glass())
                             .overflow_hidden()
-                            .when(count > 0, |s| s.child(self.render_table_header()))
+                            .when(!show_grid && count > 0, |s| {
+                                s.child(self.render_table_header())
+                            })
                             .child(list_body),
                     ),
             )
