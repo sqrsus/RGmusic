@@ -57,21 +57,3 @@ jobs:
 
       - name: 构建检查
         run: cargo check -p rgmusic-app --locked
-
-  check-macos:
-    name: check (macOS)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: .
-
-      - name: Rust 单元测试
-        run: cargo test --workspace --locked
-
-      - name: 构建检查
-        run: cargo check -p rgmusic-app --locked

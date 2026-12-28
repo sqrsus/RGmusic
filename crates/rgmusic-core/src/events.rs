@@ -45,7 +45,6 @@ pub enum CoreEvent {
     DownloadProgress(Value),
     FxSpectrum { target: EventTarget, payload: Value },
     QualityFallback(Value),
-    RecognizeTick { target: EventTarget, payload: Value },
     QqSessionExpired,
     UpdateAvailable(Value),
     UpdateProgress(Value),
@@ -74,7 +73,6 @@ impl CoreEvent {
             CoreEvent::DownloadProgress(_) => "download://progress",
             CoreEvent::FxSpectrum { .. } => "fx://spectrum",
             CoreEvent::QualityFallback(_) => "player://quality-fallback",
-            CoreEvent::RecognizeTick { .. } => "recognize://tick",
             CoreEvent::QqSessionExpired => "qq://session-expired",
             CoreEvent::UpdateAvailable(_) => "update://available",
             CoreEvent::UpdateProgress(_) => "update://progress",
@@ -101,7 +99,6 @@ impl CoreEvent {
             CoreEvent::DownloadProgress(_) => "download://progress",
             CoreEvent::FxSpectrum { .. } => "fx://spectrum",
             CoreEvent::QualityFallback(_) => "player://quality-fallback",
-            CoreEvent::RecognizeTick { .. } => "recognize://tick",
             CoreEvent::QqSessionExpired => "qq://session-expired",
             CoreEvent::UpdateAvailable(_) => "update://available",
             CoreEvent::UpdateProgress(_) => "update://progress",
@@ -122,7 +119,6 @@ impl CoreEvent {
             CoreEvent::ScanProgress { target, .. }
             | CoreEvent::LibraryChanged { target, .. }
             | CoreEvent::FxSpectrum { target, .. }
-            | CoreEvent::RecognizeTick { target, .. }
             | CoreEvent::DlyricsState { target, .. }
             | CoreEvent::Raw { target, .. } => *target,
             _ => EventTarget::Broadcast,
@@ -148,7 +144,6 @@ impl CoreEvent {
             CoreEvent::ScanProgress { payload, .. }
             | CoreEvent::LibraryChanged { payload, .. }
             | CoreEvent::FxSpectrum { payload, .. }
-            | CoreEvent::RecognizeTick { payload, .. }
             | CoreEvent::DlyricsState { payload, .. }
             | CoreEvent::Raw { payload, .. } => payload.clone(),
             CoreEvent::QqSessionExpired | CoreEvent::TrayChanged => Value::Null,
@@ -167,7 +162,6 @@ impl CoreEvent {
             "download://progress" => CoreEvent::DownloadProgress(payload),
             "fx://spectrum" => CoreEvent::FxSpectrum { target, payload },
             "player://quality-fallback" => CoreEvent::QualityFallback(payload),
-            "recognize://tick" => CoreEvent::RecognizeTick { target, payload },
             "qq://session-expired" => CoreEvent::QqSessionExpired,
             "update://available" => CoreEvent::UpdateAvailable(payload),
             "update://progress" => CoreEvent::UpdateProgress(payload),

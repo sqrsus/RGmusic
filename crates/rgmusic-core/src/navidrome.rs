@@ -376,7 +376,7 @@ fn cover_session_salt() -> &'static str {
 }
 
 /// 封面图逻辑标识（不携带鉴权凭据，严禁把 Subsonic u/t/s 写入前端 DOM 或明文 SQLite；
-/// 实际下载由后端 `fetch_cover` / `extract_cover_palette` / `smtc` 临时从凭据管理器签名）
+/// 实际下载由后端 `crate::cover` / `resolve_cover_url` / SMTC 临时从凭据管理器签名）
 pub fn cover_art_url(_server: &str, _username: &str, _password: &str, cover_art: &str) -> String {
     if cover_art.is_empty() {
         return String::new();

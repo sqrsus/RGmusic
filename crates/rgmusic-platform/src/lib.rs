@@ -54,7 +54,9 @@ impl Host for DesktopHost {
         Err("fullscreen is driven by the GPUI main window".into())
     }
     fn trim_memory(&self) {
-        self.inner.trim_memory()
+        // The NoopHost implementation is empty; route this to the real Win32
+        // working-set trim so the settings button actually reclaims RAM.
+        win::trim_process_memory();
     }
     fn main_paint_ready(&self) {
         self.inner.main_paint_ready()

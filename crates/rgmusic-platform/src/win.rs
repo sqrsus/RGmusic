@@ -28,6 +28,24 @@ pub fn apply_rounded_corners(hwnd: isize, rounded: bool) {
 #[cfg(not(windows))]
 pub fn apply_rounded_corners(_hwnd: isize, _rounded: bool) {}
 
+/// Ask the OS to trim this process' working set (the "回收内存" action).
+/// `SetProcessWorkingSetSize(-1, -1)` is the documented equivalent of
+/// `EmptyWorkingSet`: pages nobody references are released back to the system
+/// without touching live allocations. This is best-effort and never fatal.
+#[cfg(windows)]
+pub fn trim_process_memory() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn trim_process_memory() {
+    // No portable equivalent without extra platform crates; the button stays a
+    // no-op on Linux/macOS instead of silently pretending to free memory.
+}
+
 #[cfg(windows)]
 pub fn set_window_rect(hwnd: isize, x: f32, y: f32, width: f32, height: f32) {
     use windows::Win32::Foundation::HWND;

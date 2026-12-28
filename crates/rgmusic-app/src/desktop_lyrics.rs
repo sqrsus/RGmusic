@@ -277,7 +277,9 @@ impl DesktopLyricsView {
             shared.sync_x11_overlay();
         }
         let initial = window.bounds();
-        save_geometry(LyricsGeometry {
+        // Window creation runs inside the App borrow; persist off-thread instead
+        // of doing a synchronous JSON file write here.
+        save_geometry_debounced(LyricsGeometry {
             x: initial.origin.x.as_f32(),
             y: initial.origin.y.as_f32(),
             width: initial.size.width.as_f32(),

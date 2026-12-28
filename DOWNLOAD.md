@@ -10,7 +10,7 @@
 | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11（64 位 x64） | `RGmusic_<版本>_x64-setup.exe` | Inno Setup 安装向导，双击按提示安装即可；**无需 WebView2 运行时** |
 
-> Linux 与 macOS 安装包尚未发布（平台补齐见 `docs/GPUI-MIGRATION-PLAN.md` 的 P8 阶段），当前仅提供 CI 编译与单测验证。
+> 平台范围为 Windows + Linux，不考虑 macOS。Linux 安装包尚未发布（平台补齐见 `docs/GPUI-MIGRATION-PLAN.md` 的 P8 阶段，仅 Linux），当前在 Windows 与 Linux 上提供 CI 编译与单测验证。
 
 ## 这些文件不用手动下载
 

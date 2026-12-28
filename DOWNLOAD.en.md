@@ -10,7 +10,7 @@ Visit the [Releases page](https://github.com/sqrsus/RGmusic/releases/latest) and
 | --- | --- | --- | --- |
 | **Windows** | Windows 10 / 11 (64-bit x64) | `RGmusic_<version>_x64-setup.exe` | Inno Setup wizard; double-click and follow prompts. **No WebView2 Runtime required.** |
 
-> Linux and macOS installers are not yet published (platform completion is tracked under P8 in `docs/GPUI-MIGRATION-PLAN.md`); CI currently verifies compilation and unit tests on those platforms.
+> Platform scope is Windows + Linux; macOS is not considered. Linux installers are not yet published (platform completion is tracked under P8 in `docs/GPUI-MIGRATION-PLAN.md`, Linux only); CI verifies compilation and unit tests on Windows and Linux.
 
 ## Files You Do Not Need to Download Manually
 

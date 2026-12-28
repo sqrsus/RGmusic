@@ -13,12 +13,28 @@ pub enum ThemeKind {
     Dark,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub enum ThemeStyle {
     Standard,
     Skeuo,
     Liquid,
-    Sheep,
+}
+
+impl<'de> Deserialize<'de> for ThemeStyle {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        // The Sheep style was removed. Older appearance.json files still contain
+        // `"style":"Sheep"`; map those (and any unknown value) to Standard instead
+        // of failing the whole AppearancePrefs parse and resetting every setting.
+        let raw = String::deserialize(deserializer)?;
+        Ok(match raw.as_str() {
+            "Skeuo" => Self::Skeuo,
+            "Liquid" => Self::Liquid,
+            _ => Self::Standard,
+        })
+    }
 }
 
 impl ThemeStyle {
@@ -27,10 +43,9 @@ impl ThemeStyle {
             Self::Standard => "标准",
             Self::Skeuo => "拟物",
             Self::Liquid => "液态",
-            Self::Sheep => "羊羊",
         }
     }
-    pub const ALL: [Self; 4] = [Self::Standard, Self::Skeuo, Self::Liquid, Self::Sheep];
+    pub const ALL: [Self; 3] = [Self::Standard, Self::Skeuo, Self::Liquid];
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -375,52 +390,6 @@ impl Theme {
                 success: rgb(0x5eead4),
                 danger: rgb(0xfb7185),
             },
-            ThemeStyle::Sheep if kind == ThemeKind::Light => Self {
-                kind,
-                style,
-                skin: None,
-                accent_custom: None,
-                bg: rgb(0xfbf4e7),
-                bg_soft: rgb(0xf7ead7),
-                bg_elevated: rgb(0xfffbf3),
-                bg_sidebar: rgb(0xfdf6ea),
-                bg_player: rgb(0xfffbf3),
-                bg_hover: rgb(0xf4e4d1),
-                bg_active: rgb(0xf6dfe6),
-                border: rgb(0xead8c6),
-                border_strong: rgb(0xd8c1a9),
-                text: rgb(0x3d3038),
-                text_secondary: rgb(0x79636b),
-                text_muted: rgb(0xa58f94),
-                accent: rgb(0xd77f95),
-                accent_soft: rgb(0xf9e2e8),
-                accent_text: rgb(0xffffff),
-                success: rgb(0x6aa87a),
-                danger: rgb(0xd8616e),
-            },
-            ThemeStyle::Sheep => Self {
-                kind,
-                style,
-                skin: None,
-                accent_custom: None,
-                bg: rgb(0x1b171d),
-                bg_soft: rgb(0x241e26),
-                bg_elevated: rgb(0x2e2630),
-                bg_sidebar: rgb(0x201a22),
-                bg_player: rgb(0x2a222c),
-                bg_hover: rgba(0xffd7e51a),
-                bg_active: rgb(0x44313d),
-                border: rgb(0x443543),
-                border_strong: rgb(0x5e4858),
-                text: rgb(0xfaf0f3),
-                text_secondary: rgb(0xcdb8c2),
-                text_muted: rgb(0x9c868f),
-                accent: rgb(0xf0b6c2),
-                accent_soft: rgb(0x4a303a),
-                accent_text: rgb(0x2a171d),
-                success: rgb(0x9ed4a8),
-                danger: rgb(0xf58d9b),
-            },
             ThemeStyle::Standard => Self::standard_palette(kind),
         }
     }
@@ -552,10 +521,6 @@ impl Theme {
         self.style == ThemeStyle::Liquid
     }
 
-    pub fn is_sheep(&self) -> bool {
-        self.style == ThemeStyle::Sheep
-    }
-
     /// Translucent scrim laid over skin artwork to keep foreground panels legible.
     pub fn skin_scrim(&self) -> Rgba {
         if self.kind == ThemeKind::Light {
@@ -675,12 +640,23 @@ impl Theme {
     }
 
     pub fn save(&self) {
-        AppearancePrefs::update(|prefs| {
-            prefs.kind = self.kind;
-            prefs.style = self.style;
-            prefs.skin = self.skin;
-            prefs.accent = self.accent_custom;
-        });
+        // Appearance writes used to read+serialize+write appearance.json on the
+        // UI thread on every skin/accent click. Coalesce them onto the persist
+        // worker instead; shutdown still flushes via `flush_all_now`.
+        let (kind, style, skin, accent) =
+            (self.kind, self.style, self.skin, self.accent_custom);
+        crate::async_persist::submit(
+            "appearance",
+            std::time::Duration::from_millis(80),
+            move || {
+                AppearancePrefs::update(|prefs| {
+                    prefs.kind = kind;
+                    prefs.style = style;
+                    prefs.skin = skin;
+                    prefs.accent = accent;
+                });
+            },
+        );
     }
 
     pub fn r_sm(&self) -> Pixels {
@@ -688,7 +664,6 @@ impl Theme {
             ThemeStyle::Standard => px(8.0),
             ThemeStyle::Skeuo => px(4.0),
             ThemeStyle::Liquid => px(10.0),
-            ThemeStyle::Sheep => px(12.0),
         }
     }
     pub fn r_md(&self) -> Pixels {
@@ -696,7 +671,6 @@ impl Theme {
             ThemeStyle::Standard => px(12.0),
             ThemeStyle::Skeuo => px(8.0),
             ThemeStyle::Liquid => px(18.0),
-            ThemeStyle::Sheep => px(20.0),
         }
     }
     pub fn r_lg(&self) -> Pixels {
@@ -704,7 +678,6 @@ impl Theme {
             ThemeStyle::Standard => px(24.0),
             ThemeStyle::Skeuo => px(14.0),
             ThemeStyle::Liquid => px(26.0),
-            ThemeStyle::Sheep => px(28.0),
         }
     }
 }
@@ -769,7 +742,7 @@ mod tests {
 
     #[test]
     fn all_styles_and_skins_are_distinct() {
-        assert_eq!(ThemeStyle::ALL.len(), 4);
+        assert_eq!(ThemeStyle::ALL.len(), 3);
         assert_eq!(Skin::ALL.len(), 15);
         let keys: std::collections::HashSet<&str> = Skin::ALL.iter().map(|s| s.key()).collect();
         assert_eq!(keys.len(), 15);
@@ -795,12 +768,12 @@ mod tests {
 
     #[test]
     fn reset_accent_restores_style_default() {
-        let base = Theme::new(ThemeKind::Dark, ThemeStyle::Sheep, None);
+        let base = Theme::new(ThemeKind::Dark, ThemeStyle::Liquid, None);
         let custom = base.with_accent(0x22d3eeff);
         let reset = custom.reset_accent();
         assert_eq!(reset.accent_custom, None);
         assert_eq!(reset.accent, base.accent);
-        assert_eq!(reset.style, ThemeStyle::Sheep);
+        assert_eq!(reset.style, ThemeStyle::Liquid);
     }
 
     #[test]

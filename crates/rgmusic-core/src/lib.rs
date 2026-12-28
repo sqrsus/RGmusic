@@ -28,7 +28,6 @@ pub mod provider_auth;
 pub mod qq;
 pub mod qrc;
 pub mod quality_audit;
-pub mod recognize;
 pub mod session;
 pub mod smtc;
 pub mod stage_clock;

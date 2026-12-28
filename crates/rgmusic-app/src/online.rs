@@ -51,6 +51,26 @@ impl OnlineSource {
             _ => Self::Netease,
         }
     }
+
+    /// Modal title for QR login; QQ Music supports both QQ and WeChat QR codes.
+    pub fn qr_login_title(self, wechat: bool) -> String {
+        if self == Self::Qq && wechat {
+            "QQ 音乐微信扫码登录".to_string()
+        } else {
+            format!("{}扫码登录", self.label())
+        }
+    }
+
+    /// Hint shown under the QR image while waiting for a scan.
+    pub fn qr_scan_hint(self, wechat: bool) -> &'static str {
+        match (self, wechat) {
+            (Self::Netease, _) => "请使用网易云音乐 App 扫码",
+            (Self::Qq, true) => "请使用微信扫码",
+            (Self::Qq, false) => "请使用手机 QQ 扫码",
+            (Self::Kugou, _) => "请使用酷狗音乐 App 扫码",
+            (Self::Navidrome | Self::Webdav, _) => "当前音源使用用户名密码登录，无需扫码",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -330,5 +350,17 @@ mod tests {
         let t = parse_track(OnlineSource::Qq, &value).unwrap();
         assert_eq!(t.duration_ms, 180_000);
         assert_eq!(t.album, "QA");
+    }
+
+    #[test]
+    fn qq_wechat_and_qq_qr_use_distinct_titles_and_hints() {
+        assert_eq!(OnlineSource::Qq.qr_login_title(false), "QQ 音乐扫码登录");
+        assert_eq!(OnlineSource::Qq.qr_login_title(true), "QQ 音乐微信扫码登录");
+        assert_eq!(OnlineSource::Qq.qr_scan_hint(false), "请使用手机 QQ 扫码");
+        assert_eq!(OnlineSource::Qq.qr_scan_hint(true), "请使用微信扫码");
+        assert_eq!(
+            OnlineSource::Netease.qr_scan_hint(true),
+            "请使用网易云音乐 App 扫码"
+        );
     }
 }

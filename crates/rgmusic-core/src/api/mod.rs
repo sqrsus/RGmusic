@@ -4,7 +4,6 @@
 //! the shared `AppCore` handle.  Window / tray / taskbar work is delegated
 //! through `core.host`, events go through `core.events`.
 
-pub mod cover;
 pub mod desktop_lyrics;
 pub mod download;
 pub mod kugou;
@@ -16,7 +15,6 @@ pub mod playback;
 pub mod playlists;
 pub mod qq;
 pub mod quality;
-pub mod recognize;
 pub mod settings;
 pub mod skin;
 pub mod sources;
@@ -24,7 +22,6 @@ pub mod updater;
 pub mod webdav;
 pub mod window;
 
-pub use cover::*;
 pub use desktop_lyrics::*;
 pub use download::*;
 pub use kugou::*;
@@ -35,7 +32,6 @@ pub use netease::*;
 pub use playback::*;
 pub use playlists::*;
 pub use qq::*;
-pub use recognize::*;
 pub use settings::*;
 pub use skin::*;
 pub use sources::*;

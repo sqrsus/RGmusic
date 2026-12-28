@@ -46,18 +46,19 @@ pub async fn remove_skin_image(
     path: String,
 ) -> Result<(), String> {
     let skins_dir = core.app_data.join("skins");
-    let target = std::path::PathBuf::from(&path);
-    crate::api::blocking(move || {
-        if let (Ok(canon_dir), Ok(canon_target)) =
-            (std::fs::canonicalize(&skins_dir), std::fs::canonicalize(&target))
-        {
-            if canon_target.starts_with(&canon_dir) && canon_target.is_file() {
-                let _ = std::fs::remove_file(&canon_target);
-            }
+    crate::api::blocking(move || remove_skin_image_task(&skins_dir, &path)).await
+}
+
+fn remove_skin_image_task(skins_dir: &std::path::Path, path: &str) -> Result<(), String> {
+    let target = std::path::PathBuf::from(path);
+    if let (Ok(canon_dir), Ok(canon_target)) =
+        (std::fs::canonicalize(skins_dir), std::fs::canonicalize(&target))
+    {
+        if canon_target.starts_with(&canon_dir) && canon_target.is_file() {
+            let _ = std::fs::remove_file(&canon_target);
         }
-        Ok(())
-    })
-    .await
+    }
+    Ok(())
 }
 
 fn prepare_skin_image_task(app_data: std::path::PathBuf, path: String) -> Result<String, String> {
@@ -154,4 +155,38 @@ fn prepare_skin_image_task(app_data: std::path::PathBuf, path: String) -> Result
     drop(small);
     drop(img);
     Ok(dest.to_string_lossy().into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_root(tag: &str) -> std::path::PathBuf {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "rgmusic-skin-{tag}-{}-{nonce}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn remove_skin_image_only_deletes_managed_copy() {
+        let root = test_root("remove");
+        let skins = root.join("skins");
+        let outside = root.join("outside.png");
+        std::fs::create_dir_all(&skins).unwrap();
+        let managed = skins.join("abc.png");
+        std::fs::write(&managed, b"managed").unwrap();
+        std::fs::write(&outside, b"user-file").unwrap();
+
+        remove_skin_image_task(&skins, &managed.to_string_lossy()).unwrap();
+        remove_skin_image_task(&skins, &outside.to_string_lossy()).unwrap();
+
+        assert!(!managed.exists());
+        assert!(outside.exists(), "files outside the skins dir must be preserved");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -73,7 +73,7 @@ where
     dispatch(task_pool(), Box::new(task), "rgmusic-task-fallback");
 }
 
-/// 长耗时任务（下载、更新包下载、识曲采集）走独立池，避免阻塞点播与搜索。
+/// 长耗时任务（下载、更新包下载）走独立池，避免阻塞点播与搜索。
 fn spawn_long_task<F>(task: F)
 where
     F: FnOnce() + Send + 'static,
@@ -143,12 +143,17 @@ pub enum CoreSignal {
         liked: bool,
     },
     OnlineQr {
+        req_id: u64,
+        source: OnlineSource,
+        wechat: bool,
         key: String,
         image_path: Option<std::path::PathBuf>,
     },
     OnlineQrStatus {
+        req_id: u64,
         status: String,
         nickname: String,
+        error: Option<String>,
     },
     OnlineLyrics {
         key: String,
@@ -157,11 +162,6 @@ pub enum CoreSignal {
     OnlineDownloadStarted(String),
     OnlineDownloadFailed(String),
     DownloadList(Vec<OnlineTrack>),
-    RecognizeDone {
-        tracks: Vec<OnlineTrack>,
-        title: String,
-        artist: String,
-    },
     SettingsLoaded(rgmusic_core::models::SettingsPayload),
     SettingsChanged,
     SourceStatus(String),
@@ -220,15 +220,44 @@ pub struct CoreService {
 
 static QR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-fn write_qr_png(data_url: &str) -> Option<std::path::PathBuf> {
+/// Decode a PNG/JPEG/WebP/GIF `data:` URL (or bare base64 PNG) returned by the
+/// online QR endpoints. QQ Music WeChat login returns JPEG while QQ/NetEase/Kugou
+/// return PNG, so both MIME prefixes and the output extension must be preserved.
+fn decode_qr_data_url(data_url: &str) -> Option<(&'static str, Vec<u8>)> {
     use base64::Engine;
-    let raw = data_url
-        .strip_prefix("data:image/png;base64,")
-        .unwrap_or(data_url);
-    let bytes = base64::engine::general_purpose::STANDARD.decode(raw).ok()?;
+    let (ext, raw) = if let Some(rest) = data_url.strip_prefix("data:") {
+        let (meta, raw) = rest.split_once(',')?;
+        if !meta.contains(";base64") {
+            return None;
+        }
+        let ext = if meta.starts_with("image/jpeg") || meta.starts_with("image/jpg") {
+            "jpg"
+        } else if meta.starts_with("image/webp") {
+            "webp"
+        } else if meta.starts_with("image/gif") {
+            "gif"
+        } else {
+            "png"
+        };
+        (ext, raw)
+    } else {
+        ("png", data_url)
+    };
+    let cleaned: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(cleaned)
+        .ok()?;
+    if bytes.is_empty() {
+        return None;
+    }
+    Some((ext, bytes))
+}
+
+fn write_qr_image(data_url: &str) -> Option<std::path::PathBuf> {
+    let (ext, bytes) = decode_qr_data_url(data_url)?;
     let seq = QR_SEQ.fetch_add(1, Ordering::Relaxed);
     let path = std::env::temp_dir().join(format!(
-        "rgmusic-qr-{}-{seq}.png",
+        "rgmusic-qr-{}-{seq}.{ext}",
         std::process::id()
     ));
     std::fs::write(&path, bytes).ok()?;
@@ -668,6 +697,17 @@ impl CoreService {
     }
     pub fn set_fx_enabled(&self, enabled: bool) {
         self.core.engine.fx.set_enabled(enabled);
+    }
+
+    /// Tell background producers (FFT analysis, scan/download progress fan-out)
+    /// that the main window cannot consume updates right now. Used while the
+    /// window is hidden to the tray, so background CPU and allocation churn drop
+    /// without affecting playback.
+    pub fn set_frontend_suspended(&self, suspended: bool) {
+        self.core
+            .engine
+            .frontend_suspended
+            .store(suspended, Ordering::Relaxed);
     }
     pub fn seek_async(&self, ms: u64) {
         // Reserve on the UI thread so a later seek always invalidates an older
@@ -1187,21 +1227,23 @@ impl CoreService {
         });
     }
 
-    pub fn online_qr_create(&self, source: OnlineSource) {
+    pub fn online_qr_create(&self, req_id: u64, source: OnlineSource, wechat: bool) {
         let tx = self.signal_tx.clone();
         spawn_task(move || {
             let result: Result<(String, String), String> = pollster::block_on(async {
-                let value = match source {
-                    OnlineSource::Netease => rgmusic_core::api::netease_qr_create().await?,
-                    OnlineSource::Qq => rgmusic_core::api::qq_qr_create().await?,
-                    OnlineSource::Kugou => rgmusic_core::api::kugou_qr_create().await?,
-                    OnlineSource::Navidrome | OnlineSource::Webdav => {
+                let value = match (source, wechat) {
+                    (OnlineSource::Netease, _) => rgmusic_core::api::netease_qr_create().await?,
+                    (OnlineSource::Qq, true) => rgmusic_core::api::qq_wx_qr_create().await?,
+                    (OnlineSource::Qq, false) => rgmusic_core::api::qq_qr_create().await?,
+                    (OnlineSource::Kugou, _) => rgmusic_core::api::kugou_qr_create().await?,
+                    (OnlineSource::Navidrome | OnlineSource::Webdav, _) => {
                         return Err("当前音源使用用户名密码登录，无需扫码".to_string());
                     }
                 };
                 let key = value
                     .get("key")
                     .or_else(|| value.get("qrsig"))
+                    .or_else(|| value.get("uuid"))
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
@@ -1214,10 +1256,16 @@ impl CoreService {
             });
             match result {
                 Ok((key, image)) => {
-                    // Base64 decode and PNG temp write run on this worker thread,
+                    // Base64 decode and image temp write run on this worker thread,
                     // never inside the UI signal-draining loop.
-                    let image_path = write_qr_png(&image);
-                    let _ = tx.send_blocking(CoreSignal::OnlineQr { key, image_path });
+                    let image_path = write_qr_image(&image);
+                    let _ = tx.send_blocking(CoreSignal::OnlineQr {
+                        req_id,
+                        source,
+                        wechat,
+                        key,
+                        image_path,
+                    });
                 }
                 Err(error) => {
                     let _ = tx.send_blocking(CoreSignal::Error(error));
@@ -1226,18 +1274,21 @@ impl CoreService {
         });
     }
 
-    pub fn online_qr_check(&self, source: OnlineSource, key: String) {
+    pub fn online_qr_check(&self, req_id: u64, source: OnlineSource, wechat: bool, key: String) {
         let core = self.core.clone();
         let tx = self.signal_tx.clone();
         spawn_task(move || {
             let result = pollster::block_on(async {
-                match source {
-                    OnlineSource::Netease => {
+                match (source, wechat) {
+                    (OnlineSource::Netease, _) => {
                         rgmusic_core::api::netease_qr_check(&core, key).await
                     }
-                    OnlineSource::Qq => rgmusic_core::api::qq_qr_check(&core, key).await,
-                    OnlineSource::Kugou => rgmusic_core::api::kugou_qr_check(&core, key).await,
-                    OnlineSource::Navidrome | OnlineSource::Webdav => {
+                    (OnlineSource::Qq, true) => {
+                        rgmusic_core::api::qq_wx_qr_check(&core, key).await
+                    }
+                    (OnlineSource::Qq, false) => rgmusic_core::api::qq_qr_check(&core, key).await,
+                    (OnlineSource::Kugou, _) => rgmusic_core::api::kugou_qr_check(&core, key).await,
+                    (OnlineSource::Navidrome | OnlineSource::Webdav, _) => {
                         Err("当前音源使用用户名密码登录，无需扫码".to_string())
                     }
                 }
@@ -1251,12 +1302,19 @@ impl CoreService {
                         .unwrap_or("")
                         .to_string();
                     let _ = tx.send_blocking(CoreSignal::OnlineQrStatus {
+                        req_id,
                         status: status.to_string(),
                         nickname,
+                        error: None,
                     });
                 }
                 Err(error) => {
-                    let _ = tx.send_blocking(CoreSignal::Error(error));
+                    let _ = tx.send_blocking(CoreSignal::OnlineQrStatus {
+                        req_id,
+                        status: String::new(),
+                        nickname: String::new(),
+                        error: Some(error),
+                    });
                 }
             }
         });
@@ -1302,39 +1360,6 @@ impl CoreService {
             match result {
                 Ok(payload) => {
                     let _ = tx.send_blocking(CoreSignal::OnlineLyrics { key, payload });
-                }
-                Err(error) => {
-                    let _ = tx.send_blocking(CoreSignal::Error(error));
-                }
-            }
-        });
-    }
-
-    pub fn recognize_start(&self) {
-        let core = self.core.clone();
-        let tx = self.signal_tx.clone();
-        spawn_long_task(move || {
-            match pollster::block_on(rgmusic_core::api::recognize::recognize_start(
-                &core,
-                Some("loopback".to_string()),
-                None,
-            )) {
-                Ok(result) => {
-                    let mut tracks = Vec::new();
-                    if let Ok(value) = serde_json::to_value(&result.netease) {
-                        tracks.extend(crate::online::parse_songs(OnlineSource::Netease, &value));
-                    }
-                    if let Ok(value) = serde_json::to_value(&result.qq) {
-                        tracks.extend(crate::online::parse_songs(OnlineSource::Qq, &value));
-                    }
-                    if let Ok(value) = serde_json::to_value(&result.kugou) {
-                        tracks.extend(crate::online::parse_songs(OnlineSource::Kugou, &value));
-                    }
-                    let _ = tx.send_blocking(CoreSignal::RecognizeDone {
-                        tracks,
-                        title: result.recognized.title,
-                        artist: result.recognized.artist,
-                    });
                 }
                 Err(error) => {
                     let _ = tx.send_blocking(CoreSignal::Error(error));
@@ -1665,6 +1690,19 @@ impl CoreService {
         });
     }
 
+    /// Delete a superseded custom-skin copy from `$APPDATA/skins/` on the task
+    /// pool; core refuses paths outside that directory.
+    pub fn remove_skin_image_async(&self, path: String) {
+        let core = self.core.clone();
+        spawn_task(move || {
+            if let Err(message) =
+                pollster::block_on(rgmusic_core::api::skin::remove_skin_image(&core, path))
+            {
+                log::warn!("[skin] remove custom skin copy failed: {message}");
+            }
+        });
+    }
+
     pub fn update_tags_async(&self, req: rgmusic_core::api::UpdateTrackTagsReq) {
         let core = self.core.clone();
         let tx = self.signal_tx.clone();
@@ -1678,5 +1716,53 @@ impl CoreService {
                 }
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::Engine;
+
+    fn data_url(mime: &str, bytes: &[u8]) -> String {
+        format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(bytes)
+        )
+    }
+
+    #[test]
+    fn decodes_jpeg_wechat_qr_and_keeps_jpg_extension() {
+        let raw = vec![0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let url = data_url("image/jpeg", &raw);
+        let (ext, decoded) = decode_qr_data_url(&url).expect("jpeg data url");
+        assert_eq!(ext, "jpg");
+        assert_eq!(decoded, raw);
+    }
+
+    #[test]
+    fn decodes_png_data_url_and_bare_base64() {
+        let raw = vec![0x89, b'P', b'N', b'G'];
+        let url = data_url("image/png", &raw);
+        assert_eq!(decode_qr_data_url(&url), Some(("png", raw.clone())));
+        let bare = base64::engine::general_purpose::STANDARD.encode(&raw);
+        assert_eq!(decode_qr_data_url(&bare), Some(("png", raw)));
+    }
+
+    #[test]
+    fn rejects_non_base64_and_empty_qr_payloads() {
+        assert!(decode_qr_data_url("data:image/png,not-base64").is_none());
+        assert!(decode_qr_data_url("data:image/png;base64,").is_none());
+        assert!(decode_qr_data_url("!!!").is_none());
+    }
+
+    #[test]
+    fn write_qr_image_uses_mime_extension_and_cleans_up() {
+        let url = data_url("image/jpeg", &[0xFF, 0xD8, 0xFF, 0xD9]);
+        let path = write_qr_image(&url).expect("qr image written");
+        assert_eq!(path.extension().and_then(|e| e.to_str()), Some("jpg"));
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0xFF, 0xD8, 0xFF, 0xD9]);
+        assert!(path.starts_with(std::env::temp_dir()));
+        std::fs::remove_file(&path).unwrap();
     }
 }

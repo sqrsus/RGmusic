@@ -65,7 +65,6 @@ enum Nav {
     NowPlaying,
     Online,
     Sources,
-    Recognize,
     Downloads,
     Favorites,
     Recent,
@@ -233,6 +232,8 @@ pub struct MainWindow {
     tray_text: String,
     core_signals: Option<Receiver<CoreSignal>>,
     scan: Option<ScanState>,
+    /// Deadline after which a finished ("扫描完成") scan banner is dismissed.
+    scan_clear_at: Option<Instant>,
     current: Option<usize>,
     queue: Vec<i64>,
     queue_pos: usize,
@@ -324,6 +325,8 @@ pub struct MainWindow {
     online_cards: Vec<OnlineCard>,
     online_cards_title: String,
     online_qr: Option<QrState>,
+    online_qr_pending: Option<u64>,
+    online_qr_seq: u64,
     online_qr_polled_at: Instant,
     online_bootstrapped: bool,
     nav_server: Entity<TextInput>,
@@ -348,10 +351,6 @@ pub struct MainWindow {
     online_downloads: Vec<OnlineTrack>,
     download_label: String,
     download_pct: f32,
-    recognize_running: bool,
-    recognize_phase: String,
-    recognize_level: f32,
-    recognize_title: Option<(String, String)>,
     online_current: Option<OnlineTrack>,
     online_lyrics_key: Option<String>,
     settings: Option<SettingsPayload>,
@@ -421,9 +420,24 @@ pub struct MainWindow {
 
 #[derive(Debug, Clone)]
 struct QrState {
+    req_id: u64,
+    source: OnlineSource,
+    wechat: bool,
     key: String,
     image_path: Option<PathBuf>,
     status: String,
+    poll_inflight: bool,
+}
+
+/// Remove a temporary QR image off the UI thread; shared by modal close,
+/// superseded responses, and stale created-QR signals.
+fn discard_qr_image(path: Option<PathBuf>) {
+    if let Some(path) = path {
+        let key = format!("qr-remove:{}", path.display());
+        crate::async_persist::submit(key, Duration::from_millis(0), move || {
+            let _ = std::fs::remove_file(path);
+        });
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -615,7 +629,7 @@ impl MainWindow {
         let scan = core
             .as_ref()
             .and_then(|service| service.scan_state())
-            .filter(|(_, total, active)| *total > 0 || *active)
+            .filter(|(_, _, active)| *active)
             .map(|(done, total, active)| ScanState {
                 done,
                 total,
@@ -668,6 +682,7 @@ impl MainWindow {
             tray_text: String::new(),
             core_signals,
             scan,
+            scan_clear_at: None,
             current,
             queue,
             queue_pos,
@@ -787,6 +802,8 @@ impl MainWindow {
             online_cards: Vec::new(),
             online_cards_title: String::new(),
             online_qr: None,
+            online_qr_pending: None,
+            online_qr_seq: 0,
             online_qr_polled_at: Instant::now(),
             online_bootstrapped: false,
             nav_server,
@@ -811,10 +828,6 @@ impl MainWindow {
             online_downloads: Vec::new(),
             download_label: String::new(),
             download_pct: 0.0,
-            recognize_running: false,
-            recognize_phase: String::new(),
-            recognize_level: 0.0,
-            recognize_title: None,
             online_current: None,
             online_lyrics_key: None,
             settings: None,
@@ -987,8 +1000,13 @@ impl MainWindow {
             dirty = true;
         }
         self.process_core_events(events);
-        if let Some(spectrum) = self.core.as_ref().and_then(|core| core.latest_spectrum()) {
-            self.spectrum = spectrum;
+        // Only project the FFT snapshot while the visual FX layer is actually
+        // rendered; otherwise this allocated a fresh `Vec<f32>` every tick for
+        // a value nothing consumed.
+        if self.fx_enabled {
+            if let Some(spectrum) = self.core.as_ref().and_then(|core| core.latest_spectrum()) {
+                self.spectrum = spectrum;
+            }
         }
         let signals = self.core_signals.clone();
         if let Some(rx) = signals {
@@ -1222,15 +1240,46 @@ impl MainWindow {
                             self.online_liked.remove(&key);
                         }
                     }
-                    CoreSignal::OnlineQr { key, image_path } => {
+                    CoreSignal::OnlineQr {
+                        req_id,
+                        source,
+                        wechat,
+                        key,
+                        image_path,
+                    } => {
+                        if self.online_qr_pending != Some(req_id) {
+                            discard_qr_image(image_path);
+                            continue;
+                        }
+                        self.online_qr_pending = None;
                         self.clear_online_qr();
+                        self.online_qr_polled_at = Instant::now();
                         self.online_qr = Some(QrState {
+                            req_id,
+                            source,
+                            wechat,
                             key,
                             image_path,
                             status: "waiting".into(),
+                            poll_inflight: false,
                         });
                     }
-                    CoreSignal::OnlineQrStatus { status, nickname } => {
+                    CoreSignal::OnlineQrStatus {
+                        req_id,
+                        status,
+                        nickname,
+                        error,
+                    } => {
+                        if self.online_qr.as_ref().map(|qr| qr.req_id) != Some(req_id) {
+                            continue;
+                        }
+                        if let Some(qr) = &mut self.online_qr {
+                            qr.poll_inflight = false;
+                        }
+                        if let Some(error) = error {
+                            self.show_toast(format!("扫码状态获取失败：{error}").into());
+                            continue;
+                        }
                         if let Some(qr) = &mut self.online_qr {
                             qr.status = status.clone();
                         }
@@ -1262,12 +1311,6 @@ impl MainWindow {
                     }
                     CoreSignal::DownloadList(tracks) => {
                         self.online_downloads = tracks;
-                    }
-                    CoreSignal::RecognizeDone { tracks, title, artist } => {
-                        self.recognize_running = false;
-                        self.recognize_phase = "done".into();
-                        self.recognize_title = Some((title, artist));
-                        self.online_tracks = tracks;
                     }
                     CoreSignal::SettingsLoaded(settings) => {
                         self.settings = Some(settings);
@@ -1310,13 +1353,27 @@ impl MainWindow {
                         self.cache_files = files;
                     }
                     CoreSignal::SkinImagePrepared(path) => {
-                        self.custom_skin = Some(path);
+                        let old = self.custom_skin.replace(path.clone());
+                        if let Some(old) = old {
+                            if old != path {
+                                if let Some(core) = &self.core {
+                                    core.remove_skin_image_async(old);
+                                }
+                            }
+                        }
                         self.theme.skin = None;
                         self.theme.save();
-                        AppearancePrefs::update(|prefs| {
-                            prefs.custom_skin = self.custom_skin.clone();
-                            prefs.skin = None;
-                        });
+                        let custom_skin = self.custom_skin.clone();
+                        crate::async_persist::submit(
+                            "appearance_custom_skin",
+                            Duration::from_millis(80),
+                            move || {
+                                AppearancePrefs::update(|prefs| {
+                                    prefs.custom_skin = custom_skin;
+                                    prefs.skin = None;
+                                });
+                            },
+                        );
                         self.show_toast("自定义皮肤已应用".into());
                     }
                     CoreSignal::ActionDone(message) => self.show_toast(message.into()),
@@ -1345,7 +1402,6 @@ impl MainWindow {
                     CoreSignal::ValueResult { kind, value } => self.handle_value_result(kind, &value),
                     CoreSignal::Error(e) => {
                         self.online_loading = false;
-                        self.recognize_running = false;
                         self.show_toast(e.into());
                     }
                 }
@@ -1366,10 +1422,21 @@ impl MainWindow {
                 if !local_starting {
                     if self.online_current.is_none() {
                         if let Some(id) = snapshot.state.info.id {
-                            if let Some(idx) = self.data.tracks.iter().position(|t| t.id == id) {
+                            let track_changed = self.last_engine_seq != 0
+                                && self.last_engine_seq != snapshot.state.seq;
+                            // The engine id is stable for the whole track, so only
+                            // run the O(library)/O(queue) lookups when it actually
+                            // changes (or the UI hasn't caught up yet).
+                            if self.current_track().map(|t| t.id) == Some(id) {
+                                if track_changed {
+                                    self.lyrics_for = None;
+                                    self.request_lyrics(id);
+                                    self.save_session();
+                                }
+                            } else if let Some(idx) =
+                                self.data.tracks.iter().position(|t| t.id == id)
+                            {
                                 // 引擎内预载直接续播时（seq 变化），同步 UI 队列位置与歌词
-                                let track_changed = self.last_engine_seq != 0
-                                    && self.last_engine_seq != snapshot.state.seq;
                                 self.current = Some(idx);
                                 if let Some(qpos) = self.queue.iter().position(|qid| *qid == id) {
                                     self.queue_pos = qpos;
@@ -1397,9 +1464,12 @@ impl MainWindow {
                 // WebDAV 等在线封面的逻辑 URI（webdav-cover://）在起播解析后落为本地缓存路径，
                 // 由引擎快照回填给 online_current，驱动底栏/正在播放封面与系统媒体控件同步显示。
                 if let Some(online) = self.online_current.as_mut() {
-                    if !snapshot.state.info.cover.is_empty()
+                    // Compare the path first: this runs on every 200ms tick, and
+                    // the `is_file` stat is only needed when the cover actually
+                    // changed (previously it hit the filesystem every tick).
+                    if online.cover != snapshot.state.info.cover
+                        && !snapshot.state.info.cover.is_empty()
                         && std::path::Path::new(&snapshot.state.info.cover).is_file()
-                        && online.cover != snapshot.state.info.cover
                         && (snapshot.state.info.qid.as_deref() == Some(online.id.as_str())
                             || snapshot.state.info.qid.is_none())
                     {
@@ -1463,13 +1533,13 @@ impl MainWindow {
         self.update_desktop_lyrics();
         self.update_taskbar_lyrics();
         let tray_text = if self.playing {
-            let (line, _, _) = self.current_lyric();
+            let line = self.current_lyric_line();
             if line.is_empty() {
                 self.current_track()
                     .map(|track| format!("{} - {}", track.title, track.artist))
                     .unwrap_or_else(|| "RGmusic".to_string())
             } else {
-                line
+                line.to_string()
             }
         } else {
             "RGmusic".to_string()
@@ -1490,6 +1560,20 @@ impl MainWindow {
                 core.shrink_sqlite_cache();
             }
         }
+        match self.scan {
+            Some(scan) if scan.active => self.scan_clear_at = None,
+            Some(_) => {
+                let deadline = *self
+                    .scan_clear_at
+                    .get_or_insert_with(|| Instant::now() + Duration::from_secs(4));
+                if Instant::now() >= deadline {
+                    self.scan = None;
+                    self.scan_clear_at = None;
+                    dirty = true;
+                }
+            }
+            None => self.scan_clear_at = None,
+        }
         dirty
     }
 
@@ -1508,15 +1592,6 @@ impl MainWindow {
                     } else {
                         Some(ScanState { done, total, active })
                     };
-                }
-                CoreEvent::FxSpectrum { payload, .. } => {
-                    if let Some(bands) = payload.get("bands").and_then(|v| v.as_array()) {
-                        self.spectrum = bands
-                            .iter()
-                            .filter_map(|v| v.as_f64())
-                            .map(|v| v as f32)
-                            .collect();
-                    }
                 }
                 CoreEvent::UpdateProgress(payload) => {
                     let received = payload.get("received").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1562,14 +1637,6 @@ impl MainWindow {
                         if let Some(pct) = payload.get("pct").and_then(|v| v.as_f64()) {
                             self.download_pct = (pct as f32 / 100.0).clamp(0.0, 1.0);
                         }
-                    }
-                }
-                CoreEvent::RecognizeTick { payload, .. } => {
-                    if let Some(phase) = payload.get("phase").and_then(|v| v.as_str()) {
-                        self.recognize_phase = phase.to_string();
-                    }
-                    if let Some(level) = payload.get("level").and_then(|v| v.as_f64()) {
-                        self.recognize_level = level as f32;
                     }
                 }
                 CoreEvent::LibraryChanged { .. } => {
@@ -1729,13 +1796,9 @@ impl MainWindow {
     }
 
     fn clear_online_qr(&mut self) {
+        self.online_qr_pending = None;
         if let Some(qr) = self.online_qr.take() {
-            if let Some(path) = qr.image_path {
-                let key = format!("qr-remove:{}", path.display());
-                crate::async_persist::submit(key, Duration::from_millis(0), move || {
-                    let _ = std::fs::remove_file(path);
-                });
-            }
+            discard_qr_image(qr.image_path);
         }
     }
 
@@ -1777,6 +1840,9 @@ impl MainWindow {
             }
         };
         if hidden {
+            if let Some(core) = &self.core {
+                core.set_frontend_suspended(true);
+            }
             log::info!("[window] hidden to tray");
             false
         } else {
@@ -1785,6 +1851,20 @@ impl MainWindow {
     }
 
     fn show_main_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(core) = &self.core {
+            core.set_frontend_suspended(false);
+            // Scan progress events are suppressed while hidden; re-sync the
+            // in-flight banner from the snapshot instead of leaving it stale.
+            if let Some((done, total, active)) = core.scan_state() {
+                if active {
+                    self.scan = Some(ScanState {
+                        done,
+                        total,
+                        active,
+                    });
+                }
+            }
+        }
         #[cfg(windows)]
         if self.hwnd != 0 {
             let hwnd = self.hwnd;
@@ -2167,41 +2247,37 @@ impl MainWindow {
         }
     }
 
-    fn create_online_qr(&mut self) {
+    /// Start a fresh QR login for the current source. `wechat` only affects QQ
+    /// Music, which supports both QQ-app and WeChat QR codes.
+    fn create_online_qr(&mut self, wechat: bool) {
+        self.clear_online_qr();
+        let source = self.online_source;
+        let wechat = wechat && source == OnlineSource::Qq;
+        self.online_qr_seq = self.online_qr_seq.wrapping_add(1).max(1);
+        let req_id = self.online_qr_seq;
         if let Some(core) = &self.core {
-            core.online_qr_create(self.online_source);
+            self.online_qr_pending = Some(req_id);
+            self.online_qr_polled_at = Instant::now();
+            core.online_qr_create(req_id, source, wechat);
         }
     }
 
     fn poll_online_qr(&mut self) {
-        let Some(qr) = &self.online_qr else {
+        let Some(qr) = self.online_qr.as_mut() else {
             return;
         };
-        if qr.status == "success" || qr.status == "expired" {
+        if qr.poll_inflight || qr.status == "success" || qr.status == "expired" {
             return;
         }
+        qr.poll_inflight = true;
+        let (req_id, source, wechat, key) = (qr.req_id, qr.source, qr.wechat, qr.key.clone());
         if let Some(core) = &self.core {
-            core.online_qr_check(self.online_source, qr.key.clone());
-        }
-    }
-
-    fn start_recognize(&mut self) {
-        self.recognize_running = true;
-        self.recognize_phase = "listening".into();
-        self.recognize_level = 0.0;
-        self.recognize_title = None;
-        self.online_tracks.clear();
-        if let Some(core) = &self.core {
-            core.recognize_start();
+            // Poll with the source/mode stored on the QR itself, not the
+            // currently selected tab; switching tabs must not corrupt login.
+            core.online_qr_check(req_id, source, wechat, key);
         } else {
-            self.recognize_running = false;
+            qr.poll_inflight = false;
         }
-    }
-
-    fn stop_recognize(&mut self) {
-        rgmusic_core::api::recognize_stop();
-        self.recognize_running = false;
-        self.recognize_phase.clear();
     }
 
     fn show_toast(&mut self, message: SharedString) {
@@ -2550,33 +2626,36 @@ impl MainWindow {
         result
     }
 
-    fn current_lyric(&self) -> (String, String, String) {
+    /// Borrow the active lyric line (text, translation, next line) instead of
+    /// cloning three `String`s on every 200ms tick for the tray/taskbar/desktop
+    /// lyric consumers. Empty strings mean "no synced line right now".
+    fn current_lyric_parts(&self) -> (&str, &str, &str) {
         let Some(lines) = self.lyrics.as_ref().map(|payload| &payload.lines) else {
-            return (String::new(), String::new(), String::new());
+            return ("", "", "");
         };
         let Some(index) = self.lyric_line_index() else {
-            return (String::new(), String::new(), String::new());
+            return ("", "", "");
         };
-        let text = lines
-            .get(index)
-            .map(|line| line.text.clone())
-            .unwrap_or_default();
-        let trans = lines
-            .get(index)
-            .and_then(|line| line.trans.clone())
-            .unwrap_or_default();
+        let Some(line) = lines.get(index) else {
+            return ("", "", "");
+        };
+        let trans = line.trans.as_deref().unwrap_or("");
         let next = lines
             .get(index + 1)
-            .map(|line| line.text.clone())
-            .unwrap_or_default();
-        (text, trans, next)
+            .map(|line| line.text.as_str())
+            .unwrap_or("");
+        (line.text.as_str(), trans, next)
+    }
+
+    fn current_lyric_line(&self) -> &str {
+        self.current_lyric_parts().0
     }
 
     fn update_desktop_lyrics(&self) {
         if self.desktop_lyrics.hwnd() == 0 {
             return;
         }
-        let (text, trans, next) = self.current_lyric();
+        let (text, trans, next) = self.current_lyric_parts();
         let title = self
             .current_track()
             .map(|track| format!("{} - {}", track.title, track.artist))
@@ -2586,7 +2665,7 @@ impl MainWindow {
                     .map(|track| format!("{} - {}", track.title, track.artist))
             })
             .unwrap_or_else(|| "RGmusic".to_string());
-        self.desktop_lyrics.update(&text, &trans, &next, &title);
+        self.desktop_lyrics.update(text, trans, next, &title);
     }
 
     fn save_taskbar_prefs(&self) {
@@ -2656,7 +2735,7 @@ impl MainWindow {
         if !self.taskbar_enabled {
             return;
         }
-        let (text, _, _) = self.current_lyric();
+        let text = self.current_lyric_line().to_string();
         if text == self.last_taskbar_line {
             return;
         }
@@ -2958,8 +3037,10 @@ impl MainWindow {
     }
 
     fn set_skin(&mut self, skin: Option<Skin>) {
-        if self.custom_skin.is_some() {
-            self.custom_skin = None;
+        if let Some(old) = self.custom_skin.take() {
+            if let Some(core) = &self.core {
+                core.remove_skin_image_async(old);
+            }
             AppearancePrefs::update(|prefs| prefs.custom_skin = None);
         }
         self.theme = self.theme.with_skin(skin);
@@ -2990,7 +3071,12 @@ impl MainWindow {
 
     fn toggle_skin_fx(&mut self) {
         self.fx_enabled = !self.fx_enabled;
-        AppearancePrefs::update(|prefs| prefs.fx_enabled = self.fx_enabled);
+        let enabled = self.fx_enabled;
+        crate::async_persist::submit(
+            "appearance_fx",
+            Duration::from_millis(80),
+            move || AppearancePrefs::update(|prefs| prefs.fx_enabled = enabled),
+        );
         if let Some(core) = &self.core {
             core.set_fx_enabled(self.fx_enabled);
         }
@@ -3022,13 +3108,31 @@ impl MainWindow {
                 if let Some(core) = &this.core {
                     core.prepare_skin_image_async(path.to_string_lossy().into_owned());
                 } else {
-                    this.custom_skin = Some(path.to_string_lossy().into_owned());
+                    let old = this.custom_skin.replace(path.to_string_lossy().into_owned());
+                    if let Some(old) = old {
+                        if Some(old.as_str()) != this.custom_skin.as_deref() {
+                            crate::async_persist::submit(
+                                format!("skin-remove:{old}"),
+                                Duration::from_millis(0),
+                                move || {
+                                    let _ = std::fs::remove_file(old);
+                                },
+                            );
+                        }
+                    }
                     this.theme.skin = None;
                     this.theme.save();
-                    AppearancePrefs::update(|prefs| {
-                        prefs.custom_skin = this.custom_skin.clone();
-                        prefs.skin = None;
-                    });
+                    let custom_skin = this.custom_skin.clone();
+                    crate::async_persist::submit(
+                        "appearance_custom_skin",
+                        Duration::from_millis(80),
+                        move || {
+                            AppearancePrefs::update(|prefs| {
+                                prefs.custom_skin = custom_skin;
+                                prefs.skin = None;
+                            });
+                        },
+                    );
                     this.show_toast("自定义皮肤已应用".into());
                 }
                 cx.notify();
@@ -3038,8 +3142,16 @@ impl MainWindow {
     }
 
     fn clear_custom_skin(&mut self) {
-        self.custom_skin = None;
-        AppearancePrefs::update(|prefs| prefs.custom_skin = None);
+        if let Some(old) = self.custom_skin.take() {
+            if let Some(core) = &self.core {
+                core.remove_skin_image_async(old);
+            }
+        }
+        crate::async_persist::submit(
+            "appearance_custom_skin",
+            Duration::from_millis(80),
+            || AppearancePrefs::update(|prefs| prefs.custom_skin = None),
+        );
         self.show_toast("已关闭皮肤".into());
     }
 
@@ -3058,7 +3170,11 @@ impl MainWindow {
             let key = format!("custom:{path}");
             if let Some((cached_key, image)) = &self.custom_bg_img {
                 if cached_key == &key {
-                    return Some((cached_key.clone(), image.clone(), 1.0));
+                    return Some((
+                        cached_key.clone(),
+                        image.clone(),
+                        self.skin_opacity as f32 / 100.0,
+                    ));
                 }
             }
             // Negative cache: a missing/invalid/oversized custom wallpaper must
@@ -3082,7 +3198,7 @@ impl MainWindow {
                         }
                     }
                     self.custom_bg_failed_key = None;
-                    return Some((key, image, 1.0));
+                    return Some((key, image, self.skin_opacity as f32 / 100.0));
                 }
                 self.custom_bg_failed_key = Some(key);
             }
@@ -3390,15 +3506,24 @@ impl MainWindow {
                 return cached.clone();
             }
         }
+        // Index tracks once instead of a linear scan per queue entry: rebuilding
+        // the queue overlay with a large library was O(queue × library) and ran
+        // on the UI thread whenever `data_rev` changed.
+        let by_id: std::collections::HashMap<i64, usize> = self
+            .data
+            .tracks
+            .iter()
+            .enumerate()
+            .map(|(index, track)| (track.id, index))
+            .collect();
         let items: std::rc::Rc<Vec<(i64, SharedString, String)>> = std::rc::Rc::new(
             self.queue
                 .iter()
                 .copied()
                 .map(|id| {
-                    self.data
-                        .tracks
-                        .iter()
-                        .find(|track| track.id == id)
+                    by_id
+                        .get(&id)
+                        .and_then(|index| self.data.tracks.get(*index))
                         .map(|track| (id, track.title.clone(), track.duration_text()))
                         .unwrap_or((id, SharedString::from("未知曲目"), "--:--".to_string()))
                 })
@@ -3471,8 +3596,12 @@ impl MainWindow {
             .enumerate()
             .filter(|(_, t)| {
                 let nav_ok = match self.nav {
-                    Nav::Library | Nav::NowPlaying | Nav::Online | Nav::Sources
-                    | Nav::Recognize | Nav::Downloads | Nav::Settings => !t.missing,
+                    Nav::Library
+                    | Nav::NowPlaying
+                    | Nav::Online
+                    | Nav::Sources
+                    | Nav::Downloads
+                    | Nav::Settings => !t.missing,
                     Nav::Favorites => t.liked,
                     Nav::Recent => t.last_played > 0,
                     Nav::Playlist(_) => playlist_match
@@ -3685,33 +3814,6 @@ impl MainWindow {
                     )
                     .into_any_element();
             }
-            if t.is_sheep() {
-                let image = self.cached_image("sheep:mountains", ImageFormat::Webp, assets::sheep_mountains(t.kind));
-                return div()
-                    .absolute()
-                    .size_full()
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(80.0))
-                            .right(px(-40.0))
-                            .w(px(460.0))
-                            .h(px(300.0))
-                            .opacity(0.24 + energy * 0.16)
-                            .child(img(ImageSource::Image(image)).size_full().object_fit(ObjectFit::Contain)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(96.0))
-                            .left(px(220.0))
-                            .w(px(320.0))
-                            .h(px(80.0))
-                            .opacity(0.12 + energy * 0.14)
-                            .child(svg().data(assets::sheep_waves()).size_full().text_color(t.accent)),
-                    )
-                    .into_any_element();
-            }
             if t.is_skeuo() {
                 let mut bars: Vec<AnyElement> = Vec::new();
                 for i in 0..12 {
@@ -3770,16 +3872,6 @@ impl MainWindow {
     }
 
     fn brand_logo(&self, px_size: f32) -> AnyElement {
-        if self.theme.is_sheep() {
-            let image = self.cached_image("sheep:emblem", ImageFormat::Webp, assets::sheep_emblem(self.theme.kind));
-            return div()
-                .size(px(px_size))
-                .flex_shrink_0()
-                .rounded(px(10.0))
-                .overflow_hidden()
-                .child(img(ImageSource::Image(image)).size_full().object_fit(ObjectFit::Contain))
-                .into_any_element();
-        }
         let image = self.cached_image("brand:logo", ImageFormat::Png, assets::brand_logo_png());
         div()
             .size(px(px_size))
@@ -4158,7 +4250,7 @@ impl MainWindow {
                 .into_any_element()
         };
 
-        // Original NAV order: 资料库 / 我喜欢 / 最近播放 / 网易云 / QQ音乐 / 酷狗 / 听歌识曲 / 在线音源.
+        // Original NAV order: 资料库 / 我喜欢 / 最近播放 / 网易云 / QQ音乐 / 酷狗 / 在线音源.
         let liked_count = self.data.tracks.iter().filter(|tr| tr.liked).count()
             + self.online_liked.len();
         let primary_navs = div()
@@ -4171,7 +4263,6 @@ impl MainWindow {
             .child(self.nav_item("nav-netease", "网易云", "cloud", Nav::Online, Some(OnlineSource::Netease), None, cx))
             .child(self.nav_item("nav-qq", "QQ音乐", "disc-album", Nav::Online, Some(OnlineSource::Qq), None, cx))
             .child(self.nav_item("nav-kugou", "酷狗", "music-2", Nav::Online, Some(OnlineSource::Kugou), None, cx))
-            .child(self.nav_item("nav-recognize", "听歌识曲", "audio-lines", Nav::Recognize, None, None, cx))
             .child(self.nav_item("nav-sources", "在线音源", "radio", Nav::Sources, None, None, cx));
 
         let mut sidebar = div()
@@ -5173,7 +5264,9 @@ impl MainWindow {
 
     fn render_now_playing(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
-        let online = self.online_current.clone();
+        // Borrow: this runs on every playback frame; cloning ~6 `String`s just
+        // to read title/artist/album/cover was pure churn.
+        let online = self.online_current.as_ref();
         let local = self.current_track();
         if online.is_none() && local.is_none() {
             return div()
@@ -5374,34 +5467,6 @@ impl MainWindow {
                                                 .bg(rgba(0x22d3ee33)),
                                         )
                                     })
-                                    .when(t.is_sheep(), |s| {
-                                        s.child(
-                                            div()
-                                                .absolute()
-                                                .left(px(-28.0))
-                                                .top(px(-28.0))
-                                                .size(px(296.0))
-                                                .opacity(0.32)
-                                                .child(
-                                                    img(ImageSource::Image(self.cached_image(
-                                                        "sheep:hero",
-                                                        ImageFormat::Webp,
-                                                        assets::sheep_hero(t.kind),
-                                                    )))
-                                                    .size_full()
-                                                    .object_fit(ObjectFit::Contain),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .absolute()
-                                                .left(px(20.0))
-                                                .top(px(20.0))
-                                                .size(px(200.0))
-                                                .opacity(0.18)
-                                                .child(svg().data(assets::sheep_brocade()).size_full().text_color(t.accent)),
-                                        )
-                                    })
                                     .child(if let Some(path) = cover {
                                         div()
                                             .size(px(240.0))
@@ -5413,35 +5478,17 @@ impl MainWindow {
                                             .child(img(path).size(px(240.0)).image_cache(&self.cover_cache).object_fit(ObjectFit::Cover))
                                             .into_any_element()
                                     } else {
-                                        let fallback: AnyElement = if t.is_sheep() {
-                                            div()
-                                                .size(px(240.0))
-                                                .rounded(t.r_md())
-                                                .overflow_hidden()
-                                                .child(
-                                                    img(ImageSource::Image(self.cached_image(
-                                                        "sheep:album",
-                                                        ImageFormat::Webp,
-                                                        assets::sheep_album_art(),
-                                                    )))
-                                                    .size_full()
-                                                    .object_fit(ObjectFit::Cover),
-                                                )
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .size(px(240.0))
-                                                .rounded(t.r_md())
-                                                .bg(t.accent_soft)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .text_size(px(64.0))
-                                                .text_color(t.accent)
-                                                .child("♪")
-                                                .into_any_element()
-                                        };
-                                        fallback
+                                        div()
+                                            .size(px(240.0))
+                                            .rounded(t.r_md())
+                                            .bg(t.accent_soft)
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .text_size(px(64.0))
+                                            .text_color(t.accent)
+                                            .child("♪")
+                                            .into_any_element()
                                     }),
                             )
                             .child(div().text_size(px(21.0)).text_color(t.text).child(title))
@@ -5797,10 +5844,25 @@ impl MainWindow {
                                     ui::ButtonKind::Secondary,
                                 )
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.create_online_qr();
+                                        this.create_online_qr(false);
                                         cx.notify();
                                     })),
                             )
+                            .when(self.online_source == OnlineSource::Qq, |row| {
+                                row.child(
+                                    ui::button(
+                                        "online-qr-wechat",
+                                        "QQ 音乐微信扫码",
+                                        t,
+                                        ui::ButtonKind::Secondary,
+                                    )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.online_source = OnlineSource::Qq;
+                                            this.create_online_qr(true);
+                                            cx.notify();
+                                        })),
+                                )
+                            })
                             .child(
                                 ui::button("online-refresh", "刷新", t, ui::ButtonKind::Ghost)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -6033,117 +6095,6 @@ impl MainWindow {
             .into_any_element()
     }
 
-    fn render_recognize(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-        let mut results: Vec<AnyElement> = Vec::new();
-        for (index, track) in self.online_tracks.iter().enumerate() {
-            results.push(self.render_online_track_row(index, track, cx));
-        }
-        div()
-            .flex()
-            .flex_col()
-            .size_full()
-            .gap_3()
-            .child(div().text_size(px(28.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(t.text).child("听歌识曲"))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap_3()
-                    .p(px(18.0))
-                    .rounded(t.r_md())
-                    .bg(t.bg_elevated)
-                    .border_1()
-                    .border_color(t.border)
-                    .child(
-                        div()
-                            .size(px(64.0))
-                            .rounded_full()
-                            .bg(t.accent_soft)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(26.0))
-                            .text_color(t.accent)
-                            .child("◉"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(13.0))
-                            .text_color(t.text_secondary)
-                            .child(if self.recognize_running {
-                                "正在聆听本机播放音频，最长 12 秒…"
-                            } else if self.recognize_title.is_some() {
-                                "识别完成"
-                            } else {
-                                "播放任意歌曲后点击开始，或使用麦克风"
-                            }),
-                    )
-                    .when(self.recognize_running, |this| {
-                        this.child(
-                            div()
-                                .w(px(320.0))
-                                .h(px(5.0))
-                                .rounded_full()
-                                .bg(t.bg_soft)
-                                .child(
-                                    div()
-                                        .h_full()
-                                        .w(relative(self.recognize_level.clamp(0.0, 1.0)))
-                                        .rounded_full()
-                                        .bg(t.accent),
-                                ),
-                        )
-                    })
-                    .when_some(self.recognize_title.clone(), |this, (title, artist)| {
-                        this.child(
-                            div()
-                                .text_size(px(15.0))
-                                .text_color(t.text)
-                                .child(format!("{title} — {artist}")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                ui::button(
-                                    "rec-start",
-                                    if self.recognize_running { "聆听中…" } else { "开始识别" },
-                                    t,
-                                    ui::ButtonKind::Primary,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if !this.recognize_running {
-                                        this.start_recognize();
-                                    }
-                                    cx.notify();
-                                })),
-                            )
-                            .child(
-                                ui::button("rec-stop", "停止", t, ui::ButtonKind::Ghost)
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.stop_recognize();
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .id("recognize-results-scroll")
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .overflow_y_scroll()
-                    .children(results),
-            )
-            .into_any_element()
-    }
-
     fn render_sources(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let input_box = |child: AnyElement| {
@@ -6238,17 +6189,22 @@ impl MainWindow {
                             .gap_2()
                             .child(ui::button("qr-login-netease", "网易云扫码", t, ui::ButtonKind::Secondary).on_click(cx.listener(|this, _, _, cx| {
                                 this.online_source = OnlineSource::Netease;
-                                this.create_online_qr();
+                                this.create_online_qr(false);
                                 cx.notify();
                             })))
                             .child(ui::button("qr-login-qq", "QQ 音乐扫码", t, ui::ButtonKind::Secondary).on_click(cx.listener(|this, _, _, cx| {
                                 this.online_source = OnlineSource::Qq;
-                                this.create_online_qr();
+                                this.create_online_qr(false);
+                                cx.notify();
+                            })))
+                            .child(ui::button("qr-login-qq-wechat", "QQ 音乐微信扫码", t, ui::ButtonKind::Secondary).on_click(cx.listener(|this, _, _, cx| {
+                                this.online_source = OnlineSource::Qq;
+                                this.create_online_qr(true);
                                 cx.notify();
                             })))
                             .child(ui::button("qr-login-kugou", "酷狗扫码", t, ui::ButtonKind::Secondary).on_click(cx.listener(|this, _, _, cx| {
                                 this.online_source = OnlineSource::Kugou;
-                                this.create_online_qr();
+                                this.create_online_qr(false);
                                 cx.notify();
                             }))),
                     ),
@@ -6265,7 +6221,7 @@ impl MainWindow {
             "scanned" => "已扫码，请在手机上确认",
             "success" => "登录成功",
             "expired" => "二维码已过期",
-            _ => "请使用网易云音乐 App 扫码",
+            _ => qr.source.qr_scan_hint(qr.wechat),
         };
         Some(
             deferred(
@@ -6286,7 +6242,7 @@ impl MainWindow {
                         cx.notify();
                     }))
                     .child(
-                        ui::modal_card(t, 340.0, format!("{}扫码登录", self.online_source.label()).into())
+                        ui::modal_card(t, 340.0, qr.source.qr_login_title(qr.wechat).into())
                             .child(
                                 div()
                                     .flex()
@@ -7029,7 +6985,6 @@ impl MainWindow {
             Nav::Settings => self.render_settings(cx),
             Nav::Online => self.render_online(cx),
             Nav::Sources => self.render_sources(cx),
-            Nav::Recognize => self.render_recognize(cx),
             Nav::Downloads => self.render_downloads(cx),
             _ => self.render_library(window, cx),
         };
@@ -7053,7 +7008,7 @@ impl MainWindow {
                     .min_h(px(0.0))
                     .p(px(24.0))
                     .rounded(px(24.0))
-                    .bg(if self.theme.is_sheep() { ui::sheep_tint(self.theme) } else { self.theme.card_glass() })
+                    .bg(self.theme.card_glass())
                     .overflow_hidden()
                     .child(body),
             )
@@ -7065,7 +7020,8 @@ impl MainWindow {
     fn render_player(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let track = self.current_track();
-        let online = self.online_current.clone();
+        // Borrow instead of deep-cloning the online track on every frame.
+        let online = self.online_current.as_ref();
         let cover_path = if let Some(o) = &online {
             if !o.cover.is_empty() && std::path::Path::new(&o.cover).is_file() {
                 Some(PathBuf::from(&o.cover))
@@ -9210,8 +9166,72 @@ fn now_secs() -> i64 {
 }
 
 impl MainWindow {
+    /// Window-level slider drag tracker & release guard. Registered via a
+    /// non-interactive canvas paint closure (no hitbox, never blocks clicks),
+    /// independent of child hitbox hover so releasing outside the slider
+    /// rectangle or even outside the OS window always ends the drag.
+    fn slider_drag_guard(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.weak_entity();
+        canvas(
+            |_, _, _| {},
+            move |_, _, window, _| {
+                window.on_mouse_event({
+                    let weak = weak.clone();
+                    move |event: &gpui::MouseMoveEvent, phase: gpui::DispatchPhase, _window, cx| {
+                        if phase != gpui::DispatchPhase::Bubble {
+                            return;
+                        }
+                        let _ = weak.update(cx, |this, cx| {
+                            if event.pressed_button != Some(MouseButton::Left) {
+                                if this.dragging_progress || this.dragging_volume {
+                                    this.commit_pending_seek();
+                                    this.dragging_progress = false;
+                                    this.dragging_volume = false;
+                                    cx.notify();
+                                }
+                                return;
+                            }
+                            if this.dragging_progress {
+                                this.preview_seek_from_x(event.position.x.as_f32());
+                                cx.notify();
+                            }
+                            if this.dragging_volume {
+                                this.volume_from_x(event.position.x.as_f32());
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+                window.on_mouse_event({
+                    let weak = weak.clone();
+                    move |event: &gpui::MouseUpEvent, phase: gpui::DispatchPhase, _window, cx| {
+                        if phase != gpui::DispatchPhase::Bubble
+                            || event.button != MouseButton::Left
+                        {
+                            return;
+                        }
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.dragging_progress || this.dragging_volume {
+                                this.commit_pending_seek();
+                                this.dragging_progress = false;
+                                this.dragging_volume = false;
+                                cx.notify();
+                            }
+                        });
+                    }
+                });
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element()
+    }
+
     fn render_mini(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let progress_bounds = self.progress_bounds.clone();
         let track = self.current_track();
         let title = track.map(|track| track.title.clone()).unwrap_or_else(|| "RGmusic".into());
         let artist = track.map(|track| track.artist.clone()).unwrap_or_default();
@@ -9312,25 +9332,105 @@ impl MainWindow {
                             .child(div().text_size(px(11.0)).text_color(t.text_muted).child(artist))
                             .child(
                                 div()
-                                    .h(px(4.0))
+                                    .relative()
+                                    .h(px(14.0))
                                     .w_full()
-                                    .rounded_full()
-                                    .bg(t.bg_soft)
+                                    .flex()
+                                    .items_center()
+                                    .child(
+                                        canvas(
+                                            move |bounds, _, _| progress_bounds.set(bounds),
+                                            |_, _, _, _| {},
+                                        )
+                                        .absolute()
+                                        .top_0()
+                                        .left_0()
+                                        .size_full(),
+                                    )
                                     .child(
                                         div()
-                                            .h_full()
-                                            .w(relative(progress))
+                                            .h(px(4.0))
+                                            .w_full()
                                             .rounded_full()
-                                            .bg(t.accent),
+                                            .bg(t.bg_soft)
+                                            .child(
+                                                div()
+                                                    .h_full()
+                                                    .w(relative(progress))
+                                                    .rounded_full()
+                                                    .bg(t.accent),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("mini-seek-hit")
+                                            .absolute()
+                                            .top_0()
+                                            .left_0()
+                                            .size_full()
+                                            .bg(rgba(0x00000001))
+                                            .occlude()
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                                                    this.dragging_progress = true;
+                                                    this.seek_from_x(event.position.x.as_f32());
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .on_mouse_move(cx.listener(
+                                                |this, event: &gpui::MouseMoveEvent, _, cx| {
+                                                    if this.dragging_progress {
+                                                        if event.pressed_button
+                                                            != Some(MouseButton::Left)
+                                                        {
+                                                            this.dragging_progress = false;
+                                                            this.commit_pending_seek();
+                                                        } else {
+                                                            this.preview_seek_from_x(
+                                                                event.position.x.as_f32(),
+                                                            );
+                                                        }
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            ))
+                                            .on_mouse_up(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.commit_pending_seek();
+                                                    this.dragging_progress = false;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .on_mouse_up_out(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.commit_pending_seek();
+                                                    this.dragging_progress = false;
+                                                    cx.notify();
+                                                }),
+                                            ),
                                     ),
                             ),
                     )
                     .child(
-                        ui::icon_button("mini-prev", "◀", t, false, 30.0, 13.0)
+                        div()
+                            .id("mini-prev")
+                            .size(px(30.0))
+                            .rounded(px(9.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(t.text)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.shade_hover()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.prev_track();
                                 cx.notify();
-                            })),
+                            }))
+                            .child(icon_svg("skip-back-fill", 15.0, t.text)),
                     )
                     .child(
                         div()
@@ -9350,11 +9450,21 @@ impl MainWindow {
                             .child(if self.playing { "❚❚" } else { "▶" }),
                     )
                     .child(
-                        ui::icon_button("mini-next", "▶", t, false, 30.0, 13.0)
+                        div()
+                            .id("mini-next")
+                            .size(px(30.0))
+                            .rounded(px(9.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_color(t.text)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(t.shade_hover()))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.next_track(false);
                                 cx.notify();
-                            })),
+                            }))
+                            .child(icon_svg("skip-forward-fill", 15.0, t.text)),
                     ),
             )
             .into_any_element()
@@ -9363,9 +9473,12 @@ impl MainWindow {
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let weak_slider_guard = cx.weak_entity();
         if self.mini_mode {
-            let mut root = div().relative().size_full().child(self.render_mini(window, cx));
+            let mut root = div()
+                .relative()
+                .size_full()
+                .child(self.render_mini(window, cx))
+                .child(self.slider_drag_guard(cx));
             if let Some((message, _)) = &self.toast {
                 root = root.child(deferred(toast_overlay(self.theme, message.clone())).priority(70));
             }
@@ -9423,64 +9536,7 @@ impl Render for MainWindow {
             .child(self.render_titlebar(window, cx))
             .child(self.render_player(cx))
             .child(self.render_overlays(cx))
-            // Window-level slider drag tracker & release guard. Registered via a
-            // non-interactive canvas paint closure (no hitbox, never blocks clicks),
-            // independent of child hitbox hover so releasing outside the slider
-            // rectangle or even outside the OS window always ends the drag.
-            .child(
-                canvas(
-                    |_, _, _| {},
-                    move |_, _, window, _| {
-                        window.on_mouse_event({
-                            let weak = weak_slider_guard.clone();
-                            move |event: &gpui::MouseMoveEvent, phase: gpui::DispatchPhase, _window, cx| {
-                                if phase != gpui::DispatchPhase::Bubble {
-                                    return;
-                                }
-                                let _ = weak.update(cx, |this, cx| {
-                                    if event.pressed_button != Some(MouseButton::Left) {
-                                        if this.dragging_progress || this.dragging_volume {
-                                            this.commit_pending_seek();
-                                            this.dragging_progress = false;
-                                            this.dragging_volume = false;
-                                            cx.notify();
-                                        }
-                                        return;
-                                    }
-                                    if this.dragging_progress {
-                                        this.preview_seek_from_x(event.position.x.as_f32());
-                                        cx.notify();
-                                    }
-                                    if this.dragging_volume {
-                                        this.volume_from_x(event.position.x.as_f32());
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        });
-                        window.on_mouse_event({
-                            let weak = weak_slider_guard.clone();
-                            move |event: &gpui::MouseUpEvent, phase: gpui::DispatchPhase, _window, cx| {
-                                if phase != gpui::DispatchPhase::Bubble || event.button != MouseButton::Left {
-                                    return;
-                                }
-                                let _ = weak.update(cx, |this, cx| {
-                                    if this.dragging_progress || this.dragging_volume {
-                                        this.commit_pending_seek();
-                                        this.dragging_progress = false;
-                                        this.dragging_volume = false;
-                                        cx.notify();
-                                    }
-                                });
-                            }
-                        });
-                    },
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            )
+            .child(self.slider_drag_guard(cx))
             .into_any_element()
     }
 }

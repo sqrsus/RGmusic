@@ -1,5 +1,5 @@
 //! Reusable P2 widgets: buttons, inputs, dropdown, modal, toast, menus.
-//! P6 extends them with theme-style surfaces (skeuo bevel, liquid glass, sheep soft).
+//! P6 extends them with theme-style surfaces (skeuo bevel, liquid glass).
 
 pub mod text_input;
 
@@ -8,7 +8,7 @@ use gpui::{
     div, linear_color_stop, linear_gradient, px, Background, Div, ElementId, SharedString, Stateful,
 };
 
-use crate::theme::{Theme, ThemeKind, ThemeStyle};
+use crate::theme::{Theme, ThemeStyle};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ButtonKind {
@@ -67,7 +67,7 @@ pub fn button(
         .gap_2()
         .h(px(34.0))
         .px(px(14.0))
-        .rounded(if theme.is_liquid() || theme.is_sheep() {
+        .rounded(if theme.is_liquid() {
             theme.r_md()
         } else {
             theme.r_sm()
@@ -113,7 +113,7 @@ pub fn icon_button(
         .items_center()
         .justify_center()
         .size(px(size))
-        .rounded(if theme.is_liquid() || theme.is_sheep() {
+        .rounded(if theme.is_liquid() {
             theme.r_md()
         } else {
             theme.r_sm()
@@ -261,11 +261,3 @@ pub fn divider(theme: Theme) -> Div {
     div().h(px(1.0)).w_full().bg(theme.border)
 }
 
-/// Warm accent wash shared by sheep-style surfaces.
-pub fn sheep_tint(theme: Theme) -> gpui::Rgba {
-    if theme.kind == ThemeKind::Light {
-        gpui::rgba(0xfce8ec55)
-    } else {
-        gpui::rgba(0xf0b6c218)
-    }
-}

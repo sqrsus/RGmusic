@@ -232,18 +232,13 @@ pub fn run_scan(core: Arc<AppCore>) {
     st.library_rev
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     emit(total, total, false);
-    // 若主窗口可见且非挂起，通知前端静默刷新（覆盖后台目录自动监听触发的增量扫描）
-    if !st
-        .engine
-        .frontend_suspended
-        .load(std::sync::atomic::Ordering::Relaxed)
-    {
-        st.emit_to(
-            EventTarget::Main,
-            "library://changed",
-            serde_json::json!({}),
-        );
-    }
+    // 曲库内容变化必须通知前端，即使窗口暂时挂起（隐藏到托盘）：该事件很稀疏，
+    // 而漏发会让窗口恢复后一直显示旧曲库，直到下一次文件变化才刷新。
+    st.emit_to(
+        EventTarget::Main,
+        "library://changed",
+        serde_json::json!({}),
+    );
 }
 
 /// 跨平台实时目录自动监听（兼容本地磁盘与 SMB/NAS 网络映射盘）：

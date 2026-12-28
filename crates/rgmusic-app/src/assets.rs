@@ -1,4 +1,4 @@
-//! Embedded visual assets: built-in skin artwork and sheep-theme originals.
+//! Embedded visual assets: built-in skin artwork and brand artwork.
 //!
 //! Raster skin scenes are derived from the legacy `src/skins/presets.ts` SVG
 //! scenes and `src/assets/skins/*.jpg` wallpapers, resized to a uniform
@@ -6,7 +6,7 @@
 
 use gpui::ImageFormat;
 
-use crate::theme::{Skin, ThemeKind};
+use crate::theme::Skin;
 
 const WEBP: ImageFormat = ImageFormat::Webp;
 
@@ -29,39 +29,6 @@ pub fn skin_art(skin: Skin) -> (&'static [u8], ImageFormat) {
         Skin::XmasHearth => &include_bytes!("../assets/skins/xmas-hearth.webp")[..],
     };
     (bytes, WEBP)
-}
-
-pub fn sheep_emblem(kind: ThemeKind) -> &'static [u8] {
-    match kind {
-        ThemeKind::Light => &include_bytes!("../assets/sheep/sheep-emblem-light.webp")[..],
-        ThemeKind::Dark => &include_bytes!("../assets/sheep/sheep-emblem-dark.webp")[..],
-    }
-}
-
-pub fn sheep_hero(kind: ThemeKind) -> &'static [u8] {
-    match kind {
-        ThemeKind::Light => &include_bytes!("../assets/sheep/sheep-hero-light.webp")[..],
-        ThemeKind::Dark => &include_bytes!("../assets/sheep/sheep-hero-dark.webp")[..],
-    }
-}
-
-pub fn sheep_mountains(kind: ThemeKind) -> &'static [u8] {
-    match kind {
-        ThemeKind::Light => &include_bytes!("../assets/sheep/mountains-light.webp")[..],
-        ThemeKind::Dark => &include_bytes!("../assets/sheep/mountains-dark.webp")[..],
-    }
-}
-
-pub fn sheep_album_art() -> &'static [u8] {
-    include_bytes!("../assets/sheep/album-art.webp")
-}
-
-pub fn sheep_brocade() -> &'static [u8] {
-    include_bytes!("../assets/sheep/brocade.svg")
-}
-
-pub fn sheep_waves() -> &'static [u8] {
-    include_bytes!("../assets/sheep/waves.svg")
 }
 
 /// True 320x200 preview thumbnails (~250 KB decoded RGBA each instead of ~4 MB per
