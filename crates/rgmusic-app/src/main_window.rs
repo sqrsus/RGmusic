@@ -14,7 +14,7 @@ use gpui::{
     anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient, px, relative, rgba, svg, uniform_list, Anchor, AnyElement, App, Bounds,
     Context, Entity, FocusHandle, Focusable, Image, ImageFormat, ImageSource, ObjectFit, IntoElement, MouseButton, PathPromptOptions, SharedString, point, size,
     Stateful, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-    FontWeight, WindowControlArea, WindowHandle, WindowKind, WindowOptions,
+    FontWeight, WindowHandle, WindowKind, WindowOptions,
 };
 
 use rgmusic_platform::hotkeys::HotkeyAction;
@@ -245,6 +245,9 @@ pub struct MainWindow {
     library_reload_dirty: bool,
     library_initial_loaded: bool,
     initial_session_track: Option<i64>,
+    /// Set when the previous session was playing; consumed by the first
+    /// LibraryLoaded so startup resumes playback once the library is ready.
+    resume_on_start: bool,
     playing: bool,
     progress_ms: u64,
     volume: f32,
@@ -288,6 +291,7 @@ pub struct MainWindow {
     sleep_deadline: Option<Instant>,
     sleep_menu_open: bool,
     mini_mode: bool,
+    mini_pinned: bool,
     normal_geometry: Option<WindowGeometry>,
     eq_enabled: bool,
     lyrics: Option<LyricsPayload>,
@@ -359,6 +363,10 @@ pub struct MainWindow {
     session_saved_at: Instant,
     textures: Arc<TextureCache>,
     cover_cache: Entity<BoundedImageCache>,
+    /// Track/nav identity used to trim the cover cache when playback moves on.
+    cover_trim_nav: Nav,
+    cover_trim_track: Option<i64>,
+    cover_trim_online: Option<String>,
     data_rev: u64,
     filter_cache: std::cell::RefCell<
         Option<(Nav, String, SortMode, u64, std::rc::Rc<Vec<usize>>)>,
@@ -586,6 +594,8 @@ impl MainWindow {
             .map(|service| play_session::load(service.app_data()))
             .unwrap_or_default();
         let initial_session_track = session.track_id;
+        let resume_on_start =
+            core.is_some() && session.was_playing && session.track_id.is_some();
         let current = if core.is_some() {
             None
         } else {
@@ -694,6 +704,7 @@ impl MainWindow {
             library_reload_dirty: false,
             library_initial_loaded,
             initial_session_track,
+            resume_on_start,
             playing: false,
             progress_ms,
             volume,
@@ -741,7 +752,12 @@ impl MainWindow {
                     this.geometry.width = bounds.size.width.as_f32();
                     this.geometry.height = bounds.size.height.as_f32();
                 }
-                let geometry = this.geometry;
+                // Never persist the compact mini bounds as the startup geometry.
+                let geometry = if this.mini_mode {
+                    this.normal_geometry.unwrap_or(this.geometry)
+                } else {
+                    this.geometry
+                };
                 crate::async_persist::submit(
                     "window_geometry",
                     Duration::from_millis(300),
@@ -765,6 +781,7 @@ impl MainWindow {
             sleep_deadline: None,
             sleep_menu_open: false,
             mini_mode: false,
+            mini_pinned: false,
             normal_geometry: None,
             eq_enabled: false,
             lyrics: None,
@@ -836,6 +853,9 @@ impl MainWindow {
             session_saved_at: Instant::now(),
             textures: Arc::new(TextureCache::default()),
             cover_cache: BoundedImageCache::new_entity(cx, 64 * 1024 * 1024, 800),
+            cover_trim_nav: Nav::Library,
+            cover_trim_track: None,
+            cover_trim_online: None,
             data_rev: 0,
             filter_cache: std::cell::RefCell::new(None),
             queue_items_cache: std::cell::RefCell::new(None),
@@ -943,7 +963,7 @@ impl MainWindow {
                 this.handle_tray(tray, cx);
                 this.handle_hotkeys(hotkeys, cx);
                 this.handle_media(media, cx);
-                let dirty = this.tick();
+                let dirty = this.tick(cx);
                 if had_input || dirty || this.playing {
                     cx.notify();
                 }
@@ -954,8 +974,24 @@ impl MainWindow {
         }
     }
 
-    fn tick(&mut self) -> bool {
+    fn tick(&mut self, cx: &mut Context<Self>) -> bool {
         let mut dirty = false;
+        // The Now Playing page decodes a full 600px cover for every track. The
+        // bounded cache (64 MB) fills during rapid "next" clicks and then stays
+        // at budget, which reads as a leak. Trim it whenever the displayed track
+        // or page changes so old decoded covers are released back to the OS.
+        let trim_track = self.current_track().map(|track| track.id);
+        let trim_online = self.online_current.as_ref().map(|track| track.key());
+        if self.nav != self.cover_trim_nav
+            || trim_track != self.cover_trim_track
+            || trim_online != self.cover_trim_online
+        {
+            self.cover_trim_nav = self.nav;
+            self.cover_trim_track = trim_track;
+            self.cover_trim_online = trim_online;
+            self.cover_cache
+                .update(cx, |cache, cx| cache.trim_to(12, cx));
+        }
         if self.fade_remaining > 0 {
             dirty = true;
             self.fade_remaining -= 1;
@@ -1780,6 +1816,20 @@ impl MainWindow {
             .and_then(|id| self.queue.iter().position(|qid| *qid == id))
             .unwrap_or(0);
         self.rebuild_shuffle_order();
+        // Resume the track that was playing when the app was last closed. This
+        // has to run after the queue is rebuilt: `play_index` maps the track
+        // into the fresh queue and consumes `pending_resume` for the position.
+        if initial && std::mem::take(&mut self.resume_on_start) {
+            let resumable = self
+                .current_track()
+                .map(|t| Some(t.id) == current_id && !t.missing)
+                .unwrap_or(false);
+            if resumable {
+                if let Some(index) = self.current {
+                    self.play_index(index);
+                }
+            }
+        }
         if !initial {
             if let Some(scan) = &mut self.scan {
                 scan.active = false;
@@ -1843,6 +1893,9 @@ impl MainWindow {
             if let Some(core) = &self.core {
                 core.set_frontend_suspended(true);
             }
+            // No main-window cover is visible while hidden to the tray; keep
+            // only one recent entry so the bulk of decoded covers is released.
+            self.cover_cache.update(_cx, |cache, cx| cache.trim_to(1, cx));
             log::info!("[window] hidden to tray");
             false
         } else {
@@ -2982,12 +3035,15 @@ impl MainWindow {
         cx.notify();
         if self.mini_mode {
             self.mini_mode = false;
+            self.mini_pinned = false;
             if let Some(geometry) = self.normal_geometry.take() {
                 window.resize(size(px(geometry.width), px(geometry.height)));
                 #[cfg(windows)]
                 {
                     let hwnd = self.hwnd;
                     cx.spawn(async move |_this, _cx| {
+                        // Leaving mini mode also releases the always-on-top state.
+                        rgmusic_platform::win::set_window_topmost(hwnd, false);
                         rgmusic_platform::win::set_window_rect(
                             hwnd,
                             geometry.x,
@@ -3002,7 +3058,10 @@ impl MainWindow {
         } else {
             self.normal_geometry = Some(self.geometry);
             self.mini_mode = true;
-            window.resize(size(px(460.0), px(148.0)));
+            // The mini player renders the current 50px cover; keep a small
+            // bounded set of thumbnails instead of full-size Now Playing art.
+            self.cover_cache.update(cx, |cache, cx| cache.trim_to(12, cx));
+            window.resize(size(px(360.0), px(118.0)));
         }
     }
 
@@ -9119,6 +9178,12 @@ fn format_time(ms: u64) -> String {
     format!("{:02}:{:02}", total / 60, total % 60)
 }
 
+/// Compact M:SS form used by the original mini player time readout.
+fn format_time_compact(ms: u64) -> String {
+    let total = ms / 1000;
+    format!("{}:{:02}", total / 60, total % 60)
+}
+
 /// Lucide SVG icon using GPUI's alpha-mask tinting (inherits parent `text_color`).
 /// Map a cached 600px cover JPEG to its pre-generated 160px `_s.jpg` thumbnail
 /// when present, falling back to the original path so playback/big views are unaffected.
@@ -9233,242 +9298,433 @@ impl MainWindow {
         let t = self.theme;
         let progress_bounds = self.progress_bounds.clone();
         let track = self.current_track();
-        let title = track.map(|track| track.title.clone()).unwrap_or_else(|| "RGmusic".into());
-        let artist = track.map(|track| track.artist.clone()).unwrap_or_default();
-        let cover = track.and_then(|track| {
-            (!track.cover.is_empty() && std::path::Path::new(&track.cover).is_file())
-                .then(|| PathBuf::from(&track.cover))
-        });
-        let progress = if self.current_duration() == 0 {
+        let online = self.online_current.as_ref();
+        let has_media = online.is_some() || track.is_some();
+        let title: SharedString = online
+            .map(|o| o.title.clone().into())
+            .or_else(|| track.map(|tr| tr.title.clone()))
+            .unwrap_or_else(|| SharedString::from("RGmusic"));
+        let artist: SharedString = online
+            .map(|o| o.artist.clone().into())
+            .or_else(|| track.map(|tr| tr.artist.clone()))
+            .unwrap_or_default();
+        let liked = online
+            .map(|o| self.online_liked.contains(&o.key()))
+            .or_else(|| track.map(|tr| tr.liked))
+            .unwrap_or(false);
+        let cover_path = if let Some(o) = online {
+            (!o.cover.is_empty() && std::path::Path::new(&o.cover).is_file())
+                .then(|| PathBuf::from(&o.cover))
+        } else {
+            track.and_then(|tr| {
+                (!tr.cover.is_empty() && std::path::Path::new(&tr.cover).is_file())
+                    .then(|| PathBuf::from(&tr.cover))
+            })
+        };
+        let quality_badge = online
+            .map(|o| {
+                if o.vip {
+                    "VIP".to_string()
+                } else {
+                    o.source.label().into()
+                }
+            })
+            .or_else(|| {
+                track.and_then(|tr| (!tr.quality.is_empty()).then(|| tr.quality.to_string()))
+            });
+        let duration = self.current_duration();
+        let progress = if duration == 0 {
             0.0
         } else {
-            (self.progress_ms as f32 / self.current_duration() as f32).clamp(0.0, 1.0)
+            (self.progress_ms as f32 / duration as f32).clamp(0.0, 1.0)
         };
+        let lyric = self.current_lyric_line();
+        let lyric_text = if lyric.is_empty() {
+            title.to_string()
+        } else {
+            lyric.to_string()
+        };
+        let time_label = format!(
+            "{} / {}",
+            format_time_compact(self.progress_ms),
+            format_time_compact(duration),
+        );
+        let like_color = if liked { rgba(0xe0533fff) } else { t.text_muted };
+
+        // Upper area is a drag handle except for controls layered above it,
+        // which win GPUI hit-testing.
+        let drag_bg = with_window_drag(
+            div()
+                .id("mini-drag")
+                .absolute()
+                .top_0()
+                .left_0()
+                .right_0()
+                .h(px(78.0)),
+        );
+
+        let cover_el: AnyElement = if let Some(path) = cover_path {
+            div()
+                .size(px(50.0))
+                .rounded(px(6.0))
+                .overflow_hidden()
+                .child(
+                    img(cover_thumb_path(&path))
+                        .size(px(50.0))
+                        .image_cache(&self.cover_cache)
+                        .object_fit(ObjectFit::Cover),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .size(px(50.0))
+                .rounded(px(6.0))
+                .bg(t.shade())
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon_svg(
+                    if has_media { "disc-3" } else { "play" },
+                    20.0,
+                    t.text_muted,
+                ))
+                .into_any_element()
+        };
+
+        let mini_button = |id: &'static str, name: &str, size: f32, color| {
+            div()
+                .id(id)
+                .size(px(18.0))
+                .rounded(px(4.0))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(t.shade_hover()))
+                .child(icon_svg(name, size, color))
+        };
+
         div()
             .relative()
             .flex()
             .flex_col()
             .size_full()
-            .rounded(t.r_md())
+            .rounded(px(6.0))
             .overflow_hidden()
-            .bg(t.bg_player)
+            .bg(t.mini_surface())
             .border_1()
             .border_color(t.border)
             .text_color(t.text)
+            .child(drag_bg)
+            // Upper row: cover + title/artist/quality + transport + window actions.
             .child(
                 div()
-                    .h(px(18.0))
+                    .relative()
+                    .h(px(78.0))
                     .w_full()
-                    .bg(t.bg_elevated)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(8.0))
-                    .text_size(px(10.5))
-                    .text_color(t.text_muted)
-                    .child({
-                        let drag_area = div()
-                            .id("mini-drag")
-                            .flex()
-                            .items_center()
-                            .flex_1()
-                            .h_full()
-                            .window_control_area(WindowControlArea::Drag);
-                        #[cfg(not(windows))]
-                        let drag_area = drag_area.on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|_, _, window, _| {
-                                window.start_window_move();
-                            }),
-                        );
-                        drag_area.child("RGmusic · Mini")
-                    })
+                    .child(
+                        with_window_drag(
+                            div()
+                                .id("mini-drag-cover")
+                                .absolute()
+                                .top(px(14.0))
+                                .left(px(10.0))
+                                .child(cover_el),
+                        ),
+                    )
+                    .child(
+                        with_window_drag(
+                            div()
+                                .id("mini-drag-info")
+                                .absolute()
+                                .top(px(14.0))
+                                .left(px(68.0))
+                                .w(px(156.0))
+                                .h(px(50.0))
+                                .flex()
+                                .flex_col()
+                                .justify_center()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(t.text)
+                                        .truncate()
+                                        .child(title.clone()),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .min_w(px(0.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(t.text_muted)
+                                                .truncate()
+                                                .child(artist),
+                                        )
+                                        .when(quality_badge.is_some(), |s| {
+                                            s.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .px(px(5.0))
+                                                    .py(px(1.0))
+                                                    .rounded(px(3.0))
+                                                    .bg(t.accent_weak())
+                                                    .text_color(t.accent_strong())
+                                                    .text_size(px(9.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .child(quality_badge.unwrap_or_default()),
+                                            )
+                                        }),
+                                ),
+                        ),
+                    )
+                    // Top-right window actions: pin, restore, close.
                     .child(
                         div()
-                            .id("mini-close")
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.toggle_mini(window, cx);
-                                cx.notify();
-                            }))
-                            .child("▣"),
+                            .absolute()
+                            .top(px(16.0))
+                            .right(px(10.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(14.0))
+                            .child(
+                                mini_button(
+                                    "mini-pin",
+                                    "pin",
+                                    12.0,
+                                    if self.mini_pinned { t.accent } else { t.text_muted },
+                                )
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let hwnd = window_hwnd(window);
+                                    let next = !this.mini_pinned;
+                                    this.mini_pinned = next;
+                                    #[cfg(windows)]
+                                    {
+                                        // SetWindowPos pumps messages; never call inside App borrow.
+                                        cx.spawn(async move |_this, _cx| {
+                                            rgmusic_platform::win::set_window_topmost(hwnd, next);
+                                        })
+                                        .detach();
+                                    }
+                                    #[cfg(not(windows))]
+                                    {
+                                        let _ = hwnd;
+                                        this.show_toast("窗口置顶仅在 Windows 平台支持".into());
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                mini_button("mini-restore", "maximize-2", 12.0, t.text_muted)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.toggle_mini(window, cx);
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                mini_button("mini-close", "x", 13.0, t.text_muted)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if this.on_window_close_requested(window, cx) {
+                                            cx.quit();
+                                        } else {
+                                            cx.notify();
+                                        }
+                                    })),
+                            ),
+                    )
+                    // Lower-right transport: like, prev, play, next.
+                    .child(
+                        div()
+                            .absolute()
+                            .top(px(42.0))
+                            .right(px(10.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                mini_button(
+                                    "mini-like",
+                                    if liked { "heart-fill" } else { "heart" },
+                                    14.0,
+                                    like_color,
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(online) = this.online_current.clone() {
+                                        this.like_online_track(online);
+                                    } else if let Some(i) = this.current {
+                                        this.toggle_like(i);
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                mini_button("mini-prev", "skip-back-fill", 14.0, t.text)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.prev_track();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .id("mini-play")
+                                    .size(px(34.0))
+                                    .rounded_full()
+                                    .bg(t.accent)
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_color(t.accent_text)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_play();
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .when(!self.playing, |s| s.ml(px(2.0)))
+                                            .child(icon_svg(
+                                                if self.playing { "pause-fill" } else { "play-fill" },
+                                                15.0,
+                                                t.accent_text,
+                                            )),
+                                    ),
+                            )
+                            .child(
+                                mini_button("mini-next", "skip-forward-fill", 14.0, t.text)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.next_track(false);
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+            // Lyric / time strip.
+            .child(
+                div()
+                    .relative()
+                    .ml(px(13.0))
+                    .mr(px(13.0))
+                    .mt(px(4.0))
+                    .h(px(24.0))
+                    .rounded(px(4.0))
+                    .bg(t.mini_lyric_bg())
+                    .px(px(10.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(icon_svg("music-2", 12.0, t.accent))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .text_size(px(11.0))
+                            .text_color(t.text_secondary)
+                            .truncate()
+                            .child(lyric_text),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.0))
+                            .text_color(t.text_muted)
+                            .child(time_label),
+                    ),
+            )
+            // Hairline progress bar pinned to the bottom edge, with a taller
+            // transparent hitbox so dragging remains comfortable.
+            .child(
+                div()
+                    .absolute()
+                    .bottom(px(1.0))
+                    .left(px(4.0))
+                    .right(px(4.0))
+                    .h(px(3.0))
+                    .rounded_full()
+                    .bg(rgba(0xe2e5ebff))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(progress))
+                            .rounded_full()
+                            .bg(t.accent),
                     ),
             )
             .child(
                 div()
-                    .flex()
-                    .flex_1()
-                    .items_center()
-                    .gap_3()
-                    .px(px(12.0))
-                    .child(if let Some(path) = cover {
-                        div()
-                            .size(px(72.0))
-                            .rounded(t.r_sm())
-                            .overflow_hidden()
-                            .child(img(cover_thumb_path(&path)).size(px(72.0)).image_cache(&self.cover_cache).object_fit(ObjectFit::Cover))
-                            .into_any_element()
-                    } else {
-                        div()
-                            .size(px(72.0))
-                            .rounded(t.r_sm())
-                            .bg(t.accent_soft)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(26.0))
-                            .text_color(t.accent)
-                            .child("♪")
-                            .into_any_element()
-                    })
+                    .absolute()
+                    .bottom_0()
+                    .left(px(4.0))
+                    .right(px(4.0))
+                    .h(px(12.0))
+                    .child(
+                        canvas(
+                            move |bounds, _, _| progress_bounds.set(bounds),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full(),
+                    )
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap_1()
-                            .flex_1()
-                            .overflow_hidden()
-                            .child(div().text_size(px(14.0)).text_color(t.text).child(title))
-                            .child(div().text_size(px(11.0)).text_color(t.text_muted).child(artist))
-                            .child(
-                                div()
-                                    .relative()
-                                    .h(px(14.0))
-                                    .w_full()
-                                    .flex()
-                                    .items_center()
-                                    .child(
-                                        canvas(
-                                            move |bounds, _, _| progress_bounds.set(bounds),
-                                            |_, _, _, _| {},
-                                        )
-                                        .absolute()
-                                        .top_0()
-                                        .left_0()
-                                        .size_full(),
-                                    )
-                                    .child(
-                                        div()
-                                            .h(px(4.0))
-                                            .w_full()
-                                            .rounded_full()
-                                            .bg(t.bg_soft)
-                                            .child(
-                                                div()
-                                                    .h_full()
-                                                    .w(relative(progress))
-                                                    .rounded_full()
-                                                    .bg(t.accent),
-                                            ),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("mini-seek-hit")
-                                            .absolute()
-                                            .top_0()
-                                            .left_0()
-                                            .size_full()
-                                            .bg(rgba(0x00000001))
-                                            .occlude()
-                                            .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
-                                                    this.dragging_progress = true;
-                                                    this.seek_from_x(event.position.x.as_f32());
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .on_mouse_move(cx.listener(
-                                                |this, event: &gpui::MouseMoveEvent, _, cx| {
-                                                    if this.dragging_progress {
-                                                        if event.pressed_button
-                                                            != Some(MouseButton::Left)
-                                                        {
-                                                            this.dragging_progress = false;
-                                                            this.commit_pending_seek();
-                                                        } else {
-                                                            this.preview_seek_from_x(
-                                                                event.position.x.as_f32(),
-                                                            );
-                                                        }
-                                                        cx.notify();
-                                                    }
-                                                },
-                                            ))
-                                            .on_mouse_up(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.commit_pending_seek();
-                                                    this.dragging_progress = false;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .on_mouse_up_out(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.commit_pending_seek();
-                                                    this.dragging_progress = false;
-                                                    cx.notify();
-                                                }),
-                                            ),
-                                    ),
+                            .id("mini-seek-hit")
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .bg(rgba(0x00000001))
+                            .occlude()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                                    this.dragging_progress = true;
+                                    this.seek_from_x(event.position.x.as_f32());
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_move(cx.listener(
+                                |this, event: &gpui::MouseMoveEvent, _, cx| {
+                                    if this.dragging_progress {
+                                        if event.pressed_button != Some(MouseButton::Left) {
+                                            this.dragging_progress = false;
+                                            this.commit_pending_seek();
+                                        } else {
+                                            this.preview_seek_from_x(event.position.x.as_f32());
+                                        }
+                                        cx.notify();
+                                    }
+                                },
+                            ))
+                            .on_mouse_up(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.commit_pending_seek();
+                                    this.dragging_progress = false;
+                                    cx.notify();
+                                }),
+                            )
+                            .on_mouse_up_out(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.commit_pending_seek();
+                                    this.dragging_progress = false;
+                                    cx.notify();
+                                }),
                             ),
-                    )
-                    .child(
-                        div()
-                            .id("mini-prev")
-                            .size(px(30.0))
-                            .rounded(px(9.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(t.text)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.shade_hover()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.prev_track();
-                                cx.notify();
-                            }))
-                            .child(icon_svg("skip-back-fill", 15.0, t.text)),
-                    )
-                    .child(
-                        div()
-                            .id("mini-play")
-                            .size(px(38.0))
-                            .rounded_full()
-                            .bg(t.accent)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(t.accent_text)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_play();
-                                cx.notify();
-                            }))
-                            .child(if self.playing { "❚❚" } else { "▶" }),
-                    )
-                    .child(
-                        div()
-                            .id("mini-next")
-                            .size(px(30.0))
-                            .rounded(px(9.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_color(t.text)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.shade_hover()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.next_track(false);
-                                cx.notify();
-                            }))
-                            .child(icon_svg("skip-forward-fill", 15.0, t.text)),
                     ),
             )
             .into_any_element()
     }
+
 }
 
 impl Render for MainWindow {
@@ -9480,7 +9736,21 @@ impl Render for MainWindow {
                 .child(self.render_mini(window, cx))
                 .child(self.slider_drag_guard(cx));
             if let Some((message, _)) = &self.toast {
-                root = root.child(deferred(toast_overlay(self.theme, message.clone())).priority(70));
+                // The regular toast sits 104px above the main-window bottom,
+                // which is outside the compact mini window; anchor it inside.
+                root = root.child(
+                    deferred(
+                        div()
+                            .absolute()
+                            .bottom(px(6.0))
+                            .left_0()
+                            .right_0()
+                            .flex()
+                            .justify_center()
+                            .child(ui::toast(self.theme, message.clone())),
+                    )
+                    .priority(70),
+                );
             }
             return root.into_any_element();
         }
@@ -9615,6 +9885,13 @@ mod tests {
             !include_str!("core_service.rs").contains(legacy_needle.as_str()),
             "legacy keyring migration must stay removed"
         );
+    }
+
+    #[test]
+    fn mini_time_readout_uses_compact_minutes() {
+        assert_eq!(super::format_time_compact(31_000), "0:31");
+        assert_eq!(super::format_time_compact(250_000), "4:10");
+        assert_eq!(super::format_time_compact(3_661_000), "61:01");
     }
 
     #[test]

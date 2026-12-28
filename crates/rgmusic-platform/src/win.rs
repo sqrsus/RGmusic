@@ -67,6 +67,31 @@ pub fn set_window_rect(hwnd: isize, x: f32, y: f32, width: f32, height: f32) {
 #[cfg(not(windows))]
 pub fn set_window_rect(_hwnd: isize, _x: f32, _y: f32, _width: f32, _height: f32) {}
 
+/// Pin the window above others (mini mode always-on-top toggle).
+#[cfg(windows)]
+pub fn set_window_topmost(hwnd: isize, topmost: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowPos, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    };
+    let hwnd = HWND(hwnd as *mut _);
+    let position = if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    unsafe {
+        let _ = SetWindowPos(
+            hwnd,
+            Some(position),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_window_topmost(_hwnd: isize, _topmost: bool) {}
+
 #[cfg(windows)]
 pub fn configure_lyrics_window(hwnd: isize, click_through: bool) {
     use windows::Win32::Foundation::HWND;

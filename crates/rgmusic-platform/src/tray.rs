@@ -4,7 +4,9 @@ use std::sync::Arc;
 
 use async_channel::Sender;
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+use tray_icon::{
+    Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
@@ -55,11 +57,16 @@ impl TrayService {
 
         let mut builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu.clone()))
+            // Left/double click open the main window; only the right click keeps
+            // the native context menu.
+            .with_menu_on_left_click(false)
+            .with_menu_on_right_click(true)
             .with_tooltip("RGmusic");
         if let Some(icon) = load_icon() {
             builder = builder.with_icon(icon);
         }
         let tray = builder.build().map_err(|e| e.to_string())?;
+        let tray_id = tray.id().clone();
         log::info!("[tray] icon created");
 
         let ids = (
@@ -69,6 +76,7 @@ impl TrayService {
             prev.id().clone(),
             quit.id().clone(),
         );
+        let click_actions = actions.clone();
         std::thread::Builder::new()
             .name("tray-events".into())
             .spawn(move || {
@@ -89,6 +97,43 @@ impl TrayService {
                     };
                     if let Some(a) = action {
                         if actions.send_blocking(a).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+
+        // Tray icon clicks (single/double left click) are separate from menu
+        // events. `with_menu_on_left_click(false)` stops the menu from opening;
+        // forward left clicks as Show so they bring up the main window.
+        std::thread::Builder::new()
+            .name("tray-icon-events".into())
+            .spawn(move || {
+                let rx = TrayIconEvent::receiver();
+                // A Windows double click arrives as Click(Up) + DoubleClick +
+                // Click(Up); debounce so the window is only restored once.
+                let mut last_show = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_secs(5))
+                    .unwrap_or_else(std::time::Instant::now);
+                while let Ok(event) = rx.recv() {
+                    let show = match &event {
+                        TrayIconEvent::Click {
+                            id,
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } => id == &tray_id,
+                        TrayIconEvent::DoubleClick {
+                            id,
+                            button: MouseButton::Left,
+                            ..
+                        } => id == &tray_id,
+                        _ => false,
+                    };
+                    if show && last_show.elapsed() >= std::time::Duration::from_millis(400) {
+                        last_show = std::time::Instant::now();
+                        if click_actions.send_blocking(TrayAction::Show).is_err() {
                             break;
                         }
                     }

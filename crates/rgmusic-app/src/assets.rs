@@ -94,6 +94,8 @@ pub fn icon(name: &str) -> &'static [u8] {
         "music-4" => include_bytes!("../assets/icons/music-4.svg"),
         "folder-open" => include_bytes!("../assets/icons/folder-open.svg"),
         "x" => include_bytes!("../assets/icons/x.svg"),
+        "pin" => include_bytes!("../assets/icons/pin.svg"),
+        "maximize-2" => include_bytes!("../assets/icons/maximize-2.svg"),
         "minus" => include_bytes!("../assets/icons/minus.svg"),
         "square" => include_bytes!("../assets/icons/square.svg"),
         "copy" => include_bytes!("../assets/icons/copy.svg"),

@@ -542,6 +542,25 @@ impl Theme {
         next
     }
 
+    /// Opaque surfaces for the compact mini player. In light mode these match
+    /// the original compact card (#f7f9fe) and lyric strip (#ebeef4); dark mode
+    /// uses opaque theme tones so skins and translucent accents never bleed through.
+    pub fn mini_surface(&self) -> Rgba {
+        if matches!(self.kind, ThemeKind::Light) {
+            rgb(0xf7f9fe)
+        } else {
+            rgb(0x1a1510)
+        }
+    }
+
+    pub fn mini_lyric_bg(&self) -> Rgba {
+        if matches!(self.kind, ThemeKind::Light) {
+            rgb(0xebeef4)
+        } else {
+            rgb(0x2b241c)
+        }
+    }
+
     pub fn background(&self) -> Background {
         if let Some(skin) = self.skin {
             let (from, to) = skin.colors();

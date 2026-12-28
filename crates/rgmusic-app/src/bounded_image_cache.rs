@@ -82,6 +82,23 @@ impl BoundedImageCache {
         self.current_bytes = 0;
     }
 
+    /// Release least-recently-used entries until at most `max_entries` remain.
+    /// Used when playback moves on: the Now Playing page decodes full-size
+    /// covers (≈1.4 MB each), so without a trim the 64 MB budget slowly fills
+    /// and never returns memory to the OS while skipping tracks.
+    pub fn trim_to(&mut self, max_entries: usize, cx: &mut App) {
+        let target = max_entries.max(1);
+        while self.entries.len() > target {
+            let Some(oldest) = oldest_key(&self.entries, u64::MAX, |entry| entry.seq) else {
+                break;
+            };
+            if let Some(entry) = self.entries.remove(&oldest) {
+                self.current_bytes = self.current_bytes.saturating_sub(entry.bytes);
+                Self::release_entry(entry, cx);
+            }
+        }
+    }
+
     fn evict_overflow(&mut self, cx: &mut App, protect: u64) {
         while (self.current_bytes > self.budget_bytes || self.entries.len() > self.max_entries)
             && !self.entries.is_empty()
