@@ -142,6 +142,30 @@ pub fn show_window(hwnd: isize, show: bool) {
 #[cfg(not(windows))]
 pub fn show_window(_hwnd: isize, _show: bool) {}
 
+/// Enable/disable the OS maximize box. Mini mode disables it so clicking the
+/// restore icon (or double-clicking the drag area) cannot maximize the compact
+/// window; the normal window re-enables it on exit.
+#[cfg(windows)]
+pub fn set_window_maximizable(hwnd: isize, enabled: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, GWL_STYLE, WS_MAXIMIZEBOX,
+    };
+    let hwnd = HWND(hwnd as *mut _);
+    unsafe {
+        let mut style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if enabled {
+            style |= WS_MAXIMIZEBOX.0;
+        } else {
+            style &= !WS_MAXIMIZEBOX.0;
+        }
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_window_maximizable(_hwnd: isize, _enabled: bool) {}
+
 /// Toggle the maximized/restored state of a window.
 ///
 /// GPUI 0.3 on Windows implements `Window::zoom_window()` as a one-way

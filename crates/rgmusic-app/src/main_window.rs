@@ -3115,8 +3115,10 @@ impl MainWindow {
                 {
                     let hwnd = self.hwnd;
                     cx.spawn(async move |_this, _cx| {
-                        // Leaving mini mode also releases the always-on-top state.
+                        // Leaving mini mode also releases the always-on-top state
+                        // and restores the OS maximize box.
                         rgmusic_platform::win::set_window_topmost(hwnd, false);
+                        rgmusic_platform::win::set_window_maximizable(hwnd, true);
                         rgmusic_platform::win::set_window_rect(
                             hwnd,
                             geometry.x,
@@ -3135,6 +3137,16 @@ impl MainWindow {
             // bounded set of thumbnails instead of full-size Now Playing art.
             self.cover_cache.update(cx, |cache, cx| cache.trim_to(12, cx));
             window.resize(size(px(360.0), px(118.0)));
+            #[cfg(windows)]
+            {
+                let hwnd = self.hwnd;
+                // Mini mode must never be OS-maximized; the restore icon exits
+                // mini mode instead.
+                cx.spawn(async move |_this, _cx| {
+                    rgmusic_platform::win::set_window_maximizable(hwnd, false);
+                })
+                .detach();
+            }
         }
     }
 
@@ -5277,33 +5289,6 @@ impl MainWindow {
                             ),
                     ),
             )
-            .when(self.nav == Nav::Library, |this| {
-                this.child(
-                    div()
-                        .mt(px(12.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(self.library_tab_chip(
-                            "lib-tab-tracks",
-                            "歌曲",
-                            LibraryTab::Tracks,
-                            cx,
-                        ))
-                        .child(self.library_tab_chip(
-                            "lib-tab-albums",
-                            "专辑",
-                            LibraryTab::Albums,
-                            cx,
-                        ))
-                        .child(self.library_tab_chip(
-                            "lib-tab-artists",
-                            "艺术家",
-                            LibraryTab::Artists,
-                            cx,
-                        )),
-                )
-            })
             .when(scan.is_some(), move |this| {
                 let scan = scan.unwrap();
                 let pct = if scan.total == 0 {
@@ -5492,6 +5477,26 @@ impl MainWindow {
                                 .child(icon_svg("list-checks", 13.0, if selection_mode { t.accent_strong() } else { t.text_secondary }))
                                 .child(if selection_mode { "完成" } else { "批量管理" }),
                         )
+                    })
+                    .when(self.nav == Nav::Library, |this| {
+                        this.child(self.library_tab_chip(
+                            "lib-tab-tracks",
+                            "歌曲",
+                            LibraryTab::Tracks,
+                            cx,
+                        ))
+                        .child(self.library_tab_chip(
+                            "lib-tab-albums",
+                            "专辑",
+                            LibraryTab::Albums,
+                            cx,
+                        ))
+                        .child(self.library_tab_chip(
+                            "lib-tab-artists",
+                            "艺术家",
+                            LibraryTab::Artists,
+                            cx,
+                        ))
                     })
                     .when(self.nav != Nav::Library || library_tab == LibraryTab::Tracks, |s| {
                         s.child(div().w(px(1.0)).h(px(14.0)).mx(px(4.0)).bg(t.border))
@@ -6467,41 +6472,135 @@ impl MainWindow {
         // deep copies of all String fields on every render frame.
         let shared = std::rc::Rc::new(track.clone());
         let play_track = shared.clone();
+        let hover_play_track = shared.clone();
         let like_track = shared.clone();
         let download_track = shared;
         let source = track.source.short();
         let vip = track.vip;
+        let active = self
+            .online_current
+            .as_ref()
+            .map(|current| current.key() == key)
+            .unwrap_or(false);
+        let playing = active && self.playing;
+        let cover_path = (!track.cover.is_empty()
+            && std::path::Path::new(&track.cover).is_file())
+            .then(|| PathBuf::from(&track.cover));
+        let group_key = SharedString::from(format!("online-row-{index}-{key}"));
         div()
             .id(SharedString::from(format!("online-row-{index}-{key}")))
+            .group(group_key.clone())
             .flex()
             .items_center()
             .gap_3()
-            .h(px(56.0))
-            .px(px(10.0))
+            .h(px(64.0))
+            .px(px(24.0))
             .w_full()
             .border_b_1()
             .border_color(t.border)
-            .hover(|this| this.bg(t.bg_hover))
+            .hover(|this| this.bg(t.shade_hover()))
             .child(
                 div()
-                    .w(px(30.0))
-                    .text_size(px(11.0))
-                    .text_color(t.text_muted)
-                    .child(format!("{}", index + 1)),
+                    .relative()
+                    .w(px(40.0))
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(if active { t.accent } else { t.text_muted })
+                            .group_hover(group_key.clone(), |s| s.opacity(0.0))
+                            .child(format!("{}", index + 1)),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.0)
+                            .group_hover(group_key.clone(), |s| s.opacity(1.0))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "online-row-play-{index}-{key}"
+                                    )))
+                                    .size(px(26.0))
+                                    .rounded_full()
+                                    .bg(t.accent)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .occlude()
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.9))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if active {
+                                            this.toggle_play();
+                                        } else {
+                                            this.play_online((*hover_play_track).clone());
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg(
+                                        if playing { "pause-fill" } else { "play-fill" },
+                                        12.0,
+                                        t.accent_text,
+                                    )),
+                            ),
+                    ),
             )
+            .child(if let Some(path) = cover_path.clone() {
+                div()
+                    .size(px(44.0))
+                    .flex_shrink_0()
+                    .rounded(px(10.0))
+                    .overflow_hidden()
+                    .child(
+                        img(cover_thumb_path(&path))
+                            .size(px(44.0))
+                            .image_cache(&self.cover_cache)
+                            .object_fit(ObjectFit::Cover),
+                    )
+                    .into_any_element()
+            } else {
+                div()
+                    .size(px(44.0))
+                    .flex_shrink_0()
+                    .rounded(px(10.0))
+                    .bg(t.accent_soft)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icon_svg("music-4", 16.0, t.accent))
+                    .into_any_element()
+            })
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
                     .flex_1()
+                    .min_w(px(0.0))
                     .overflow_hidden()
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap_2()
-                            .child(div().text_size(px(13.0)).text_color(t.text).child(track.title.clone()))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .text_color(t.text)
+                                    .truncate()
+                                    .child(track.title.clone()),
+                            )
                             .when(vip, |this| {
                                 this.child(
                                     div()
@@ -6516,22 +6615,23 @@ impl MainWindow {
                     )
                     .child(
                         div()
-                            .text_size(px(11.0))
+                            .text_size(px(12.0))
                             .text_color(t.text_muted)
+                            .truncate()
                             .child(format!("{} · {}", track.artist, track.album)),
                     ),
             )
             .child(
                 div()
                     .w(px(46.0))
-                    .text_size(px(10.5))
+                    .text_size(px(11.5))
                     .text_color(t.text_muted)
                     .child(source),
             )
             .child(
                 div()
                     .w(px(48.0))
-                    .text_size(px(11.0))
+                    .text_size(px(12.5))
                     .text_color(t.text_muted)
                     .child(track.duration_text()),
             )
@@ -10180,18 +10280,9 @@ impl MainWindow {
         );
         let like_color = if liked { rgba(0xe0533fff) } else { t.text_muted };
 
-        // Upper area is a drag handle except for controls layered above it,
-        // which win GPUI hit-testing.
-        let drag_bg = with_window_drag(
-            div()
-                .id("mini-drag")
-                .absolute()
-                .top_0()
-                .left_0()
-                .right_0()
-                .h(px(78.0)),
-        );
-
+        // Only the cover/info blocks are drag handles. A full-width transparent
+        // drag layer would register as the OS caption and swallow clicks on the
+        // pin/restore/close buttons (and double-click maximize the mini window).
         let cover_el: AnyElement = if let Some(path) = cover_path {
             div()
                 .size(px(50.0))
@@ -10245,7 +10336,6 @@ impl MainWindow {
             .border_1()
             .border_color(t.border)
             .text_color(t.text)
-            .child(drag_bg)
             // Upper row: cover + title/artist/quality + transport + window actions.
             .child(
                 div()
