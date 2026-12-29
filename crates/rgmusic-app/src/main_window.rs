@@ -383,6 +383,11 @@ pub struct MainWindow {
     >,
     last_db_shrink: Instant,
     vol_popover_open: bool,
+    /// Track row currently under the pointer, and the artist label within it.
+    /// The artist takes precedence so hovering the artist tag highlights the
+    /// artist instead of keeping the whole row selected.
+    hovered_track_row: Option<i64>,
+    hovered_track_artist: Option<i64>,
     quick_search_open: bool,
     quick_search: Entity<TextInput>,
     quick_search_query: String,
@@ -905,6 +910,8 @@ impl MainWindow {
             queue_items_cache: std::cell::RefCell::new(None),
             last_db_shrink: Instant::now(),
             vol_popover_open: false,
+            hovered_track_row: None,
+            hovered_track_artist: None,
             quick_search_open: false,
             quick_search,
             quick_search_query: String::new(),
@@ -5160,13 +5167,21 @@ impl MainWindow {
         let row_id = format!("track-{track_index}");
         let track_id = track.id;
         let is_selected = self.selected.contains(&track_id);
-        let title_color = if is_current { t.accent_strong() } else { t.text };
+        let artist_hovered = self.hovered_track_artist == Some(track_id);
+        let row_hovered =
+            self.hovered_track_row == Some(track_id) && !artist_hovered;
+        let title_color = if is_current || row_hovered {
+            t.accent_strong()
+        } else {
+            t.text
+        };
         let cover_path = (!track.cover.is_empty() && std::path::Path::new(&track.cover).is_file())
             .then(|| PathBuf::from(&track.cover));
         let quality_color = if is_current { t.accent_strong() } else { t.text_muted };
         let artist_name = track.artist.to_string();
         let album_name = track.album.to_string();
         let group_key = SharedString::from(format!("track-row-{track_index}"));
+        let hover_weak = cx.weak_entity();
         div()
             .id(SharedString::from(row_id))
             .group(group_key.clone())
@@ -5180,12 +5195,37 @@ impl MainWindow {
             .border_color(t.border)
             .bg(if is_selected || is_current {
                 t.accent_weak()
+            } else if row_hovered {
+                t.shade_hover()
             } else {
                 rgba(0x00000000)
             })
             .text_size(px(13.0))
             .cursor_pointer()
-            .hover(|s| s.bg(t.shade_hover()))
+            .when(row_hovered, |s| {
+                s.border_color(t.accent_soft).shadow_md()
+            })
+            .on_hover({
+                let hover_weak = hover_weak.clone();
+                move |hovered, _, cx| {
+                    let _ = hover_weak.update(cx, |this, cx| {
+                        let changed = if *hovered {
+                            let next = Some(track_id);
+                            let changed = this.hovered_track_row != next;
+                            this.hovered_track_row = next;
+                            changed
+                        } else if this.hovered_track_row == Some(track_id) {
+                            this.hovered_track_row = None;
+                            true
+                        } else {
+                            false
+                        };
+                        if changed {
+                            cx.notify();
+                        }
+                    });
+                }
+            })
             .on_click(cx.listener(move |this, _, _, cx| {
                 if this.selection_mode {
                     if !this.selected.remove(&track_id) {
@@ -5216,7 +5256,7 @@ impl MainWindow {
                         div()
                             .text_size(px(12.5))
                             .text_color(if is_current { t.accent } else { t.text_muted })
-                            .when(!self.selection_mode, |s| {
+                            .when(!self.selection_mode && !artist_hovered, |s| {
                                 s.group_hover(group_key.clone(), |s| s.opacity(0.0))
                             })
                             .child(if self.selection_mode {
@@ -5229,7 +5269,7 @@ impl MainWindow {
                                 format!("{:02}", index + 1)
                             }),
                     )
-                    .when(!self.selection_mode, |s| {
+                    .when(!self.selection_mode && !artist_hovered, |s| {
                         s.child(
                             div()
                                 .absolute()
@@ -5321,11 +5361,46 @@ impl MainWindow {
                                     .id(SharedString::from(format!(
                                         "row-artist-{track_index}"
                                     )))
+                                    .px(px(4.0))
+                                    .py(px(1.0))
+                                    .ml(px(-4.0))
+                                    .rounded(px(4.0))
                                     .text_size(px(12.0))
-                                    .text_color(t.text_muted)
+                                    .text_color(if artist_hovered {
+                                        t.accent_strong()
+                                    } else {
+                                        t.text_muted
+                                    })
+                                    .when(artist_hovered, |s| {
+                                        s.bg(t.accent_weak())
+                                            .font_weight(FontWeight::MEDIUM)
+                                    })
                                     .truncate()
                                     .cursor_pointer()
-                                    .hover(|s| s.text_color(t.accent_strong()))
+                                    .on_hover({
+                                        let hover_weak = hover_weak.clone();
+                                        move |hovered, _, cx| {
+                                            let _ = hover_weak.update(cx, |this, cx| {
+                                                let changed = if *hovered {
+                                                    let next = Some(track_id);
+                                                    let changed =
+                                                        this.hovered_track_artist != next;
+                                                    this.hovered_track_artist = next;
+                                                    changed
+                                                } else if this.hovered_track_artist
+                                                    == Some(track_id)
+                                                {
+                                                    this.hovered_track_artist = None;
+                                                    true
+                                                } else {
+                                                    false
+                                                };
+                                                if changed {
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }
+                                    })
                                     .on_click(cx.listener(
                                         move |this, _, window, cx| {
                                             cx.stop_propagation();
@@ -5435,6 +5510,18 @@ impl MainWindow {
                             .child("⋯"),
                     ),
             )
+            .when(row_hovered, |s| {
+                s.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(10.0))
+                        .bottom(px(10.0))
+                        .w(px(3.0))
+                        .rounded_full()
+                        .bg(t.accent),
+                )
+            })
             .into_any_element()
     }
 
