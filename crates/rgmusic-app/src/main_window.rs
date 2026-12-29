@@ -12,7 +12,7 @@ use async_channel::{Receiver, Sender};
 use gpui::prelude::*;
 use gpui::{
     anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient, px, relative, rgba, svg, uniform_list, Anchor, AnyElement, App, Bounds,
-    Context, Entity, FocusHandle, Focusable, Image, ImageFormat, ImageSource, ObjectFit, IntoElement, MouseButton, PathPromptOptions, SharedString, point, size,
+    Context, Entity, FocusHandle, Focusable, Image, ImageFormat, ImageSource, ObjectFit, IntoElement, MouseButton, SharedString, point, size,
     Stateful, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
     FontWeight, WindowHandle, WindowKind, WindowOptions,
 };
@@ -44,8 +44,7 @@ use crate::desktop_lyrics::{self, DesktopLyricsShared, DesktopLyricsView};
 use crate::demo::{demo_data, from_tracks, LibraryData, UiTrack};
 use crate::online::{OnlineCard, OnlineSection, OnlineSource, OnlineTrack};
 use crate::play_session::{self, PlaySession};
-use crate::texture_cache::TextureCache;
-use crate::theme::{AppearancePrefs, Skin, Theme, ThemeKind, ThemeStyle};
+use crate::theme::{Theme, ThemeKind, ThemeStyle};
 use crate::ui;
 use crate::ui::text_input::TextInput;
 use crate::window_state::{self, WindowGeometry};
@@ -287,7 +286,6 @@ pub struct MainWindow {
     dragging_progress: bool,
     pending_seek_commit: bool,
     dragging_volume: bool,
-    spectrum: Vec<f32>,
     sleep_deadline: Option<Instant>,
     sleep_menu_open: bool,
     mini_mode: bool,
@@ -361,7 +359,7 @@ pub struct MainWindow {
     cache_bytes: u64,
     cache_files: u64,
     session_saved_at: Instant,
-    textures: Arc<TextureCache>,
+    brand_logo_img: Arc<Image>,
     cover_cache: Entity<BoundedImageCache>,
     /// Track/nav identity used to trim the cover cache when playback moves on.
     cover_trim_nav: Nav,
@@ -384,15 +382,6 @@ pub struct MainWindow {
         Option<(u64, Vec<i64>, std::rc::Rc<Vec<(i64, SharedString, String)>>)>,
     >,
     last_db_shrink: Instant,
-    custom_bg_img: Option<(String, Arc<Image>)>,
-    /// Key of a custom wallpaper that failed to load: prevents `std::fs::read`
-    /// of a missing/oversized file on every render frame.
-    custom_bg_failed_key: Option<String>,
-    active_bg: Option<(String, Arc<Image>)>,
-    skin_opacity: u8,
-    fx_enabled: bool,
-    custom_skin: Option<String>,
-    skin_picker_open: bool,
     vol_popover_open: bool,
     quick_search_open: bool,
     quick_search: Entity<TextInput>,
@@ -713,10 +702,6 @@ impl MainWindow {
             .and_then(|i| data.tracks.get(i))
             .and_then(|t| queue.iter().position(|id| *id == t.id))
             .unwrap_or(0);
-        let appearance = AppearancePrefs::load();
-        if let Some(service) = &core {
-            service.set_fx_enabled(appearance.fx_enabled);
-        }
         let taskbar_prefs = load_taskbar_prefs();
         if let Some(service) = &core {
             let color = if taskbar_prefs.color.is_empty() {
@@ -834,7 +819,6 @@ impl MainWindow {
             dragging_progress: false,
             pending_seek_commit: false,
             dragging_volume: false,
-            spectrum: Vec::new(),
             sleep_deadline: None,
             sleep_menu_open: false,
             mini_mode: false,
@@ -908,7 +892,7 @@ impl MainWindow {
             cache_bytes: 0,
             cache_files: 0,
             session_saved_at: Instant::now(),
-            textures: Arc::new(TextureCache::default()),
+            brand_logo_img: Arc::new(Image::from_bytes(ImageFormat::Png, assets::brand_logo_png().to_vec())),
             cover_cache: BoundedImageCache::new_entity(cx, 64 * 1024 * 1024, 800),
             cover_trim_nav: Nav::Library,
             cover_trim_track: None,
@@ -920,13 +904,6 @@ impl MainWindow {
             library_groups_cache: std::cell::RefCell::new(None),
             queue_items_cache: std::cell::RefCell::new(None),
             last_db_shrink: Instant::now(),
-            custom_bg_img: None,
-            custom_bg_failed_key: None,
-            active_bg: None,
-            skin_opacity: appearance.skin_opacity,
-            fx_enabled: appearance.fx_enabled,
-            custom_skin: appearance.custom_skin.filter(|p| std::path::Path::new(p).is_file()),
-            skin_picker_open: false,
             vol_popover_open: false,
             quick_search_open: false,
             quick_search,
@@ -1096,14 +1073,6 @@ impl MainWindow {
             dirty = true;
         }
         self.process_core_events(events);
-        // Only project the FFT snapshot while the visual FX layer is actually
-        // rendered; otherwise this allocated a fresh `Vec<f32>` every tick for
-        // a value nothing consumed.
-        if self.fx_enabled {
-            if let Some(spectrum) = self.core.as_ref().and_then(|core| core.latest_spectrum()) {
-                self.spectrum = spectrum;
-            }
-        }
         let signals = self.core_signals.clone();
         if let Some(rx) = signals {
             while let Ok(signal) = rx.try_recv() {
@@ -1447,30 +1416,6 @@ impl MainWindow {
                     CoreSignal::CacheStats { bytes, files } => {
                         self.cache_bytes = bytes;
                         self.cache_files = files;
-                    }
-                    CoreSignal::SkinImagePrepared(path) => {
-                        let old = self.custom_skin.replace(path.clone());
-                        if let Some(old) = old {
-                            if old != path {
-                                if let Some(core) = &self.core {
-                                    core.remove_skin_image_async(old);
-                                }
-                            }
-                        }
-                        self.theme.skin = None;
-                        self.theme.save();
-                        let custom_skin = self.custom_skin.clone();
-                        crate::async_persist::submit(
-                            "appearance_custom_skin",
-                            Duration::from_millis(80),
-                            move || {
-                                AppearancePrefs::update(|prefs| {
-                                    prefs.custom_skin = custom_skin;
-                                    prefs.skin = None;
-                                });
-                            },
-                        );
-                        self.show_toast("自定义皮肤已应用".into());
                     }
                     CoreSignal::ActionDone(message) => self.show_toast(message.into()),
                     CoreSignal::LyricCandidates { track_id, candidates } => {
@@ -3180,22 +3125,6 @@ impl MainWindow {
         self.show_toast(format!("{}{}", "主题风格：", style.label()).into());
     }
 
-    fn set_skin(&mut self, skin: Option<Skin>) {
-        if let Some(old) = self.custom_skin.take() {
-            if let Some(core) = &self.core {
-                core.remove_skin_image_async(old);
-            }
-            AppearancePrefs::update(|prefs| prefs.custom_skin = None);
-        }
-        self.theme = self.theme.with_skin(skin);
-        self.theme.save();
-        let message = match skin {
-            Some(skin) => format!("{}{}", "皮肤：", skin.label()),
-            None => "已关闭皮肤".to_string(),
-        };
-        self.show_toast(message.into());
-    }
-
     fn set_accent(&mut self, argb: Option<u32>) {
         self.theme = match argb {
             Some(argb) => self.theme.with_accent(argb),
@@ -3203,161 +3132,6 @@ impl MainWindow {
         };
         self.theme.save();
         self.show_toast("强调色已更新".into());
-    }
-
-    fn set_skin_opacity(&mut self, opacity: u8) {
-        self.skin_opacity = opacity.clamp(30, 100);
-        let value = self.skin_opacity;
-        crate::async_persist::submit("skin_opacity", Duration::from_millis(200), move || {
-            AppearancePrefs::update(|prefs| prefs.skin_opacity = value);
-        });
-    }
-
-    fn toggle_skin_fx(&mut self) {
-        self.fx_enabled = !self.fx_enabled;
-        let enabled = self.fx_enabled;
-        crate::async_persist::submit(
-            "appearance_fx",
-            Duration::from_millis(80),
-            move || AppearancePrefs::update(|prefs| prefs.fx_enabled = enabled),
-        );
-        if let Some(core) = &self.core {
-            core.set_fx_enabled(self.fx_enabled);
-        }
-    }
-
-    fn choose_custom_skin(&mut self, cx: &mut Context<Self>) {
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: None,
-        });
-        cx.spawn(async move |this, cx| {
-            let picked = match rx.await {
-                Ok(Ok(paths)) => paths,
-                Ok(Err(err)) => {
-                    log::warn!("[dialog] skin image picker failed: {err}");
-                    let _ = this.update(cx, |this, _| {
-                        this.show_toast(format!("皮肤选择失败：{err}").into());
-                    });
-                    None
-                }
-                Err(_) => None,
-            };
-            let Some(path) = picked.and_then(|paths| paths.into_iter().next()) else {
-                return;
-            };
-            let _ = this.update(cx, |this, cx| {
-                if let Some(core) = &this.core {
-                    core.prepare_skin_image_async(path.to_string_lossy().into_owned());
-                } else {
-                    let old = this.custom_skin.replace(path.to_string_lossy().into_owned());
-                    if let Some(old) = old {
-                        if Some(old.as_str()) != this.custom_skin.as_deref() {
-                            crate::async_persist::submit(
-                                format!("skin-remove:{old}"),
-                                Duration::from_millis(0),
-                                move || {
-                                    let _ = std::fs::remove_file(old);
-                                },
-                            );
-                        }
-                    }
-                    this.theme.skin = None;
-                    this.theme.save();
-                    let custom_skin = this.custom_skin.clone();
-                    crate::async_persist::submit(
-                        "appearance_custom_skin",
-                        Duration::from_millis(80),
-                        move || {
-                            AppearancePrefs::update(|prefs| {
-                                prefs.custom_skin = custom_skin;
-                                prefs.skin = None;
-                            });
-                        },
-                    );
-                    this.show_toast("自定义皮肤已应用".into());
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn clear_custom_skin(&mut self) {
-        if let Some(old) = self.custom_skin.take() {
-            if let Some(core) = &self.core {
-                core.remove_skin_image_async(old);
-            }
-        }
-        crate::async_persist::submit(
-            "appearance_custom_skin",
-            Duration::from_millis(80),
-            || AppearancePrefs::update(|prefs| prefs.custom_skin = None),
-        );
-        self.show_toast("已关闭皮肤".into());
-    }
-
-    /// Resolve an embedded or custom background texture through the bounded cache.
-    fn cached_image(&self, key: &str, format: ImageFormat, bytes: &[u8]) -> Arc<Image> {
-        if let Some(image) = self.textures.get(key) {
-            return image;
-        }
-        let image = Arc::new(Image::from_bytes(format, bytes.to_vec()));
-        self.textures.insert(key, image.clone());
-        image
-    }
-
-    fn background_image(&mut self) -> Option<(String, Arc<Image>, f32)> {
-        if let Some(path) = self.custom_skin.clone() {
-            let key = format!("custom:{path}");
-            if let Some((cached_key, image)) = &self.custom_bg_img {
-                if cached_key == &key {
-                    return Some((
-                        cached_key.clone(),
-                        image.clone(),
-                        self.skin_opacity as f32 / 100.0,
-                    ));
-                }
-            }
-            // Negative cache: a missing/invalid/oversized custom wallpaper must
-            // not trigger a fresh std::fs::read on every render frame.
-            if self.custom_bg_failed_key.as_deref() != Some(key.as_str()) {
-                let readable = std::fs::metadata(&path)
-                    .map(|m| m.is_file() && m.len() <= 24 * 1024 * 1024)
-                    .unwrap_or(false);
-                let bytes = if readable { std::fs::read(&path).ok() } else { None };
-                if let Some(bytes) = bytes {
-                    let format = match path.rsplit('.').next().map(|s| s.to_ascii_lowercase()).as_deref() {
-                        Some("png") => ImageFormat::Png,
-                        Some("jpg") | Some("jpeg") => ImageFormat::Jpeg,
-                        Some("bmp") => ImageFormat::Bmp,
-                        _ => ImageFormat::Webp,
-                    };
-                    let image = self.cached_image(&key, format, &bytes);
-                    if let Some((_, old)) = self.custom_bg_img.replace((key.clone(), image.clone())) {
-                        if old.id != image.id {
-                            self.textures.queue_evicted(old);
-                        }
-                    }
-                    self.custom_bg_failed_key = None;
-                    return Some((key, image, self.skin_opacity as f32 / 100.0));
-                }
-                self.custom_bg_failed_key = Some(key);
-            }
-            self.custom_bg_img = None;
-        } else {
-            self.custom_bg_failed_key = None;
-            if let Some((_, old)) = self.custom_bg_img.take() {
-                self.textures.queue_evicted(old);
-            }
-        }
-        let skin = self.theme.skin?;
-        let (bytes, format) = assets::skin_art(skin);
-        let key = assets::skin_art_key(skin);
-        let image = self.cached_image(&key, format, bytes);
-        Some((key, image, self.skin_opacity as f32 / 100.0))
     }
 
     fn apply_eq_preset(&mut self, preset: usize) {
@@ -4053,7 +3827,6 @@ impl MainWindow {
         cx.notify();
     }
     fn on_open_quick_search(&mut self, _: &OpenQuickSearch, window: &mut Window, cx: &mut Context<Self>) {
-        self.skin_picker_open = false;
         self.quick_search_open = true;
         self.quick_search.read(cx).handle().focus(window, cx);
         cx.notify();
@@ -4082,7 +3855,6 @@ impl MainWindow {
         self.context_menu = None;
         self.sleep_menu_open = false;
         self.vol_popover_open = false;
-        self.skin_picker_open = false;
         self.quick_search_open = false;
         self.new_playlist_open = false;
         self.playlist_menu = None;
@@ -4104,163 +3876,8 @@ impl MainWindow {
         cx.quit();
     }
 
-    fn spectrum_at(&self, index: usize) -> f32 {
-        let len = self.spectrum.len();
-        if len == 0 {
-            return 0.0;
-        }
-        self.spectrum[(index * 3) % len].clamp(0.0, 1.0)
-    }
-
-    fn spectrum_energy(&self) -> f32 {
-        if self.spectrum.is_empty() {
-            return 0.0;
-        }
-        let sum: f32 = self.spectrum.iter().take(24).sum();
-        (sum / self.spectrum.len().min(24) as f32).clamp(0.0, 1.0)
-    }
-
-    /// Release GPUI decoded textures evicted from `TextureCache` this frame.
-    /// Evicting an `Arc<Image>` alone does NOT clear `App.loading_assets`, which
-    /// would otherwise retain every decoded wallpaper for the process lifetime.
-    fn release_evicted_textures(&mut self, cx: &mut Context<Self>) {
-        let active_ids = [
-            self.active_bg.as_ref().map(|(_, img)| img.id),
-            self.custom_bg_img.as_ref().map(|(_, img)| img.id),
-        ];
-        for image in self.textures.take_evicted() {
-            if !active_ids.contains(&Some(image.id)) {
-                image.remove_asset(cx);
-            }
-        }
-    }
-
-    fn render_background_art(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        self.release_evicted_textures(cx);
-        let Some((key, image, opacity)) = self.background_image() else {
-            if let Some((_, old_image)) = self.active_bg.take() {
-                ImageSource::Image(old_image).remove_asset(cx);
-            }
-            return div().into_any_element();
-        };
-        if let Some((old_key, old_image)) = self.active_bg.as_ref() {
-            if old_key != &key {
-                ImageSource::Image(old_image.clone()).remove_asset(cx);
-            }
-        }
-        self.active_bg = Some((key, image.clone()));
-        let t = self.theme;
-        div()
-            .absolute()
-            .size_full()
-            .child(
-                div()
-                    .size_full()
-                    .opacity(opacity)
-                    .child(img(ImageSource::Image(image)).size_full().object_fit(ObjectFit::Cover)),
-            )
-            .child(div().size_full().bg(t.skin_scrim()).opacity(0.32))
-            .into_any_element()
-    }
-
-    /// Audio-reactive + style signature layer. `spectrum` is refreshed by the
-    /// `fx://spectrum` snapshot at ~30fps, so this only reads cached floats.
-    fn render_visual_fx(&self) -> AnyElement {
-        if !self.fx_enabled {
-            return div().into_any_element();
-        }
-        let t = self.theme;
-        let energy = self.spectrum_energy();
-        let skin = self.theme.skin;
-        let active_style_fx = skin.is_none() && self.custom_skin.is_none();
-
-        if active_style_fx {
-            if t.is_liquid() {
-                let glow = px(220.0 + energy * 140.0);
-                return div()
-                    .absolute()
-                    .size_full()
-                    .child(
-                        div()
-                            .absolute()
-                            .top(px(-80.0))
-                            .right(px(-60.0))
-                            .size(glow)
-                            .rounded_full()
-                            .bg(rgba(0x22d3ee2e))
-                            .opacity(0.55 + energy * 0.35),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom(px(40.0))
-                            .left(px(160.0))
-                            .size(px(260.0 + energy * 90.0))
-                            .rounded_full()
-                            .bg(rgba(0x818cf81f))
-                            .opacity(0.45 + energy * 0.3),
-                    )
-                    .into_any_element();
-            }
-            if t.is_skeuo() {
-                let mut bars: Vec<AnyElement> = Vec::new();
-                for i in 0..12 {
-                    let value = self.spectrum_at(i);
-                    bars.push(
-                        div()
-                            .w(px(6.0))
-                            .h(px(6.0 + value * 34.0))
-                            .rounded(px(2.0))
-                            .bg(t.accent)
-                            .into_any_element(),
-                    );
-                }
-                return div()
-                    .absolute()
-                    .right(px(28.0))
-                    .bottom(px(112.0))
-                    .flex()
-                    .items_end()
-                    .gap(px(3.0))
-                    .opacity(0.22)
-                    .children(bars)
-                    .into_any_element();
-            }
-            return div().into_any_element();
-        }
-
-        let count = if skin == Some(Skin::Vinyl) { 36 } else { 24 };
-        let mut bars: Vec<AnyElement> = Vec::new();
-        for i in 0..count {
-            let value = self.spectrum_at(i);
-            bars.push(
-                div()
-                    .w(if skin == Some(Skin::Vinyl) { px(8.0) } else { px(3.0) })
-                    .h(px(6.0 + value * if skin == Some(Skin::Vinyl) { 96.0 } else { 42.0 }))
-                    .rounded_full()
-                    .bg(if skin == Some(Skin::Vinyl) {
-                        rgba(0xffb066cc)
-                    } else {
-                        t.accent
-                    })
-                    .into_any_element(),
-            );
-        }
-        let reactive = skin.map(Skin::supports_fx).unwrap_or(self.custom_skin.is_some());
-        div()
-            .absolute()
-            .right(px(28.0))
-            .bottom(px(110.0))
-            .flex()
-            .items_end()
-            .gap(px(if skin == Some(Skin::Vinyl) { 4.0 } else { 3.0 }))
-            .opacity(if reactive { 0.34 } else { 0.16 + energy * 0.18 })
-            .children(bars)
-            .into_any_element()
-    }
-
     fn brand_logo(&self, px_size: f32) -> AnyElement {
-        let image = self.cached_image("brand:logo", ImageFormat::Png, assets::brand_logo_png());
+        let image = self.brand_logo_img.clone();
         div()
             .size(px(px_size))
             .flex_shrink_0()
@@ -4457,7 +4074,6 @@ impl MainWindow {
 
     fn open_quick_search_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quick_search_open = true;
-        self.skin_picker_open = false;
         self.vol_popover_open = false;
         self.sleep_menu_open = false;
         self.queue_open = false;
@@ -4824,7 +4440,7 @@ impl MainWindow {
                 .child(div().flex_1());
         }
 
-        // Bottom pinned actions: 设置 + 皮肤 (no top border, original structure).
+        // Bottom pinned actions: settings and library tools.
         let settings_active = self.nav == Nav::Settings;
         let bottom = if expanded {
             div()
@@ -4874,31 +4490,7 @@ impl MainWindow {
                                 .child(icon_svg("settings", 17.0, if settings_active { t.text } else { t.text_secondary }))
                                 .child("设置"),
                         )
-                        .child(
-                            div()
-                                .id("nav-skin")
-                                .h(px(44.0))
-                                .px(px(14.0))
-                                .rounded(px(12.0))
-                                .flex()
-                                .flex_shrink_0()
-                                .items_center()
-                                .gap(px(8.0))
-                                .bg(if self.skin_picker_open { t.shade_strong() } else { rgba(0x00000000) })
-                                .text_color(if self.skin_picker_open { t.text } else { t.text_secondary })
-                                .text_size(px(13.5))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.skin_picker_open = !this.skin_picker_open;
-                                    this.vol_popover_open = false;
-                                    this.sleep_menu_open = false;
-                                    this.queue_open = false;
-                                    cx.notify();
-                                }))
-                                .child(icon_svg("palette", 17.0, if self.skin_picker_open { t.text } else { t.text_secondary }))
-                                .child("皮肤"),
-                        ),
+
                 )
                 .into_any_element()
         } else {
@@ -4944,24 +4536,7 @@ impl MainWindow {
                         }))
                         .child(icon_svg("folder-open", 17.0, t.text_secondary)),
                 )
-                .child(
-                    div()
-                        .id("nav-skin")
-                        .size(px(40.0))
-                        .rounded(px(12.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .bg(if self.skin_picker_open { t.shade_strong() } else { rgba(0x00000000) })
-                        .text_color(if self.skin_picker_open { t.text } else { t.text_secondary })
-                        .cursor_pointer()
-                        .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.skin_picker_open = !this.skin_picker_open;
-                            cx.notify();
-                        }))
-                        .child(icon_svg("palette", 17.0, if self.skin_picker_open { t.text } else { t.text_secondary })),
-                )
+
                 .into_any_element()
         };
 
@@ -7405,147 +6980,6 @@ impl MainWindow {
                                     ),
                             ),
                     )
-                    .child(ui::divider(t))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_size(px(13.0)).text_color(t.text_secondary).child("皮肤"))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        div()
-                                            .id("skin-none")
-                                            .px(px(6.0))
-                                            .text_size(px(11.0))
-                                            .text_color(t.text_muted)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.set_skin(None);
-                                                cx.notify();
-                                            }))
-                                            .child("无皮肤"),
-                                    )
-                                    .child(
-                                        ui::button("skin-fx", if self.fx_enabled { "开启" } else { "关闭" }, t, if self.fx_enabled { ui::ButtonKind::Secondary } else { ui::ButtonKind::Ghost })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.toggle_skin_fx();
-                                                cx.notify();
-                                            }))
-                                            .child(div().ml_1().text_size(px(11.0)).text_color(t.text_muted).child("音频律动")),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(div().text_size(px(12.0)).text_color(t.text_muted).child("皮肤透明度"))
-                                    .children([40u8, 60, 70, 85, 100].iter().map(|opacity| {
-                                        let value = *opacity;
-                                        div()
-                                            .id(SharedString::from(format!("skin-opacity-{value}")))
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_skin_opacity(value);
-                                                cx.notify();
-                                            }))
-                                            .child(ui::chip(format!("{value}%"), t, self.skin_opacity == value))
-                                    })),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .child(
-                                        ui::button("skin-custom", "选择图片", t, ui::ButtonKind::Ghost)
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.choose_custom_skin(cx);
-                                                cx.notify();
-                                            })),
-                                    )
-                                    .when(self.custom_skin.is_some(), |s| {
-                                        s.child(
-                                            ui::button("skin-custom-clear", "清除图片", t, ui::ButtonKind::Ghost)
-                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                    this.clear_custom_skin();
-                                                    cx.notify();
-                                                })),
-                                        )
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_2()
-                            .children(Skin::ALL.iter().map(|skin| {
-                                let skin = *skin;
-                                let (from, to) = skin.colors();
-                                let active = self.theme.skin == Some(skin);
-                                let (bytes, format) = assets::skin_thumb_art(skin);
-                                let image = self.cached_image(&assets::skin_thumb_key(skin), format, bytes);
-                                div()
-                                    .id(SharedString::from(format!("skin-{}", skin.key())))
-                                    .w(px(126.0))
-                                    .h(px(58.0))
-                                    .rounded(t.r_sm())
-                                    .overflow_hidden()
-                                    .border_2()
-                                    .border_color(if active { t.accent } else { t.border })
-                                    .bg(linear_gradient(
-                                        135.0,
-                                        linear_color_stop(rgba(from), 0.0),
-                                        linear_color_stop(rgba(to), 1.0),
-                                    ))
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_skin(Some(skin));
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .size_full()
-                                            .child(img(ImageSource::Image(image)).size_full().object_fit(ObjectFit::Cover)),
-                                    )
-                                    .child(
-                                        div()
-                                            .absolute()
-                                            .size_full()
-                                            .px(px(7.0))
-                                            .py(px(5.0))
-                                            .flex()
-                                            .flex_col()
-                                            .justify_end()
-                                            .bg(rgba(0x00000055))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.5))
-                                                    .text_color(rgba(0xffffffee))
-                                                    .child(skin.label()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(9.0))
-                                                    .text_color(rgba(0xffffffbb))
-                                                    .child(skin.description()),
-                                            ),
-                                    )
-                            })),
-                    ),
             )
             .child(
                 ui::card(t)
@@ -8614,329 +8048,6 @@ impl MainWindow {
             .into_any_element()
     }
 
-    /// Skin & appearance picker opened from the sidebar `皮肤` button (original SkinPicker modal).
-    fn render_skin_picker_modal(&self, cx: &mut Context<Self>) -> AnyElement {
-        let t = self.theme;
-        let solid_card = gpui::Rgba { r: t.bg_elevated.r, g: t.bg_elevated.g, b: t.bg_elevated.b, a: 1.0 };
-        // Original theme.ts ACCENTS presets (RGBA with ff alpha for gpui::rgba).
-        const ACCENTS: [u32; 15] = [
-            0xf0a24aff, 0xe8823fff, 0xe8674aff, 0xd94f6eff, 0xb04a8fff,
-            0x8e6fd8ff, 0x6d6ee0ff, 0x3f8fd4ff, 0x3ba6c9ff, 0x3aa896ff,
-            0x2f9e7fff, 0x7ba85fff, 0x8f9a4dff, 0x6b7280ff, 0xa83f55ff,
-        ];
-
-        let mut swatches: Vec<AnyElement> = Vec::new();
-        for color in ACCENTS {
-            let active = self.theme.accent_custom == Some(color);
-            swatches.push(
-                div()
-                    .id(SharedString::from(format!("skin-acc-{color:08x}")))
-                    .size(px(24.0))
-                    .rounded_full()
-                    .bg(rgba(color))
-                    .border_2()
-                    .border_color(if active { t.text } else { rgba(0x00000000) })
-                    .cursor_pointer()
-                    .hover(|s| s.opacity(0.85))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_accent(Some(color));
-                        cx.notify();
-                    }))
-                    .into_any_element(),
-            );
-        }
-
-        let mut skin_tiles: Vec<AnyElement> = Vec::new();
-        for skin in Skin::ALL {
-            let skin = skin;
-            let (from, to) = skin.colors();
-            let active = self.theme.skin == Some(skin) && self.custom_skin.is_none();
-            let (bytes, format) = assets::skin_thumb_art(skin);
-            let image = self.cached_image(&assets::skin_thumb_key(skin), format, bytes);
-            skin_tiles.push(
-                div()
-                    .id(SharedString::from(format!("sp-skin-{}", skin.key())))
-                    .w(px(138.0))
-                    .h(px(64.0))
-                    .rounded(px(10.0))
-                    .overflow_hidden()
-                    .relative()
-                    .flex_shrink_0()
-                    .border_2()
-                    .border_color(if active { t.accent } else { t.border })
-                    .bg(linear_gradient(
-                        135.0,
-                        linear_color_stop(rgba(from), 0.0),
-                        linear_color_stop(rgba(to), 1.0),
-                    ))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.set_skin(Some(skin));
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .absolute()
-                            .size_full()
-                            .child(img(ImageSource::Image(image)).size_full().object_fit(ObjectFit::Cover)),
-                    )
-                    .child(
-                        div()
-                            .absolute()
-                            .bottom_0()
-                            .left_0()
-                            .right_0()
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .bg(rgba(0x00000066))
-                            .text_size(px(11.0))
-                            .text_color(rgba(0xffffffee))
-                            .child(skin.label()),
-                    )
-                    .into_any_element(),
-            );
-        }
-
-        div()
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full()
-            .bg(rgba(0x00000066))
-            .occlude()
-            .flex()
-            .items_center()
-            .justify_center()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| {
-                this.skin_picker_open = false;
-                this.focus_handle.focus(window, cx);
-                cx.stop_propagation();
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .w(px(660.0))
-                    .p(px(20.0))
-                    .rounded(px(16.0))
-                    .bg(solid_card)
-                    .border_1()
-                    .border_color(t.border)
-                    .shadow_lg()
-                    .occlude()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .text_size(px(17.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(t.text)
-                                    .child(icon_svg("palette", 18.0, t.accent))
-                                    .child("皮肤与外观"),
-                            )
-                            .child(
-                                div()
-                                    .id("skin-picker-close")
-                                    .size(px(30.0))
-                                    .rounded(px(8.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(t.text_muted)
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.skin_picker_open = false;
-                                        this.focus_handle.focus(window, cx);
-                                        cx.notify();
-                                    }))
-                                    .child(icon_svg("x", 15.0, t.text_muted)),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("skin-picker-scroll")
-                            .flex()
-                            .flex_col()
-                            .gap(px(16.0))
-                            .max_h(px(430.0))
-                            .overflow_y_scroll()
-                            .pr(px(4.0))
-                            // Style + light/dark.
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .child(div().text_size(px(13.0)).text_color(t.text_secondary).child("界面风格"))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .children(ThemeStyle::ALL.iter().map(|style| {
-                                                let style = *style;
-                                                div()
-                                                    .id(SharedString::from(format!("sp-style-{}", style.label())))
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.set_theme_style(style);
-                                                        cx.notify();
-                                                    }))
-                                                    .child(ui::chip(style.label(), t, self.theme.style == style))
-                                            }))
-                                            .child(
-                                                div()
-                                                    .id("sp-toggle-kind")
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.theme = this.theme.toggle();
-                                                        this.theme.save();
-                                                        cx.notify();
-                                                    }))
-                                                    .child(ui::chip(
-                                                        if self.theme.kind == ThemeKind::Dark { "深色模式" } else { "浅色模式" },
-                                                        t,
-                                                        false,
-                                                    )),
-                                            ),
-                                    ),
-                            )
-                            .child(ui::divider(t))
-                            // Accent swatches.
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(div().text_size(px(13.0)).text_color(t.text_secondary).child("主题色"))
-                                            .child(
-                                                div()
-                                                    .id("sp-acc-reset")
-                                                    .px(px(8.0))
-                                                    .py(px(3.0))
-                                                    .rounded(px(6.0))
-                                                    .text_size(px(11.5))
-                                                    .text_color(if self.theme.accent_custom.is_none() { t.accent_strong() } else { t.text_muted })
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(t.shade_hover()))
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.set_accent(None);
-                                                        cx.notify();
-                                                    }))
-                                                    .child("默认琥珀"),
-                                            ),
-                                    )
-                                    .child(div().flex().flex_wrap().gap(px(10.0)).children(swatches)),
-                            )
-                            .child(ui::divider(t))
-                            // Skins.
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .child(div().text_size(px(13.0)).text_color(t.text_secondary).child("皮肤壁纸"))
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(10.0))
-                                                    .child(
-                                                        div()
-                                                            .id("sp-skin-none")
-                                                            .cursor_pointer()
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.set_skin(None);
-                                                                cx.notify();
-                                                            }))
-                                                            .child(ui::chip("无皮肤", t, self.theme.skin.is_none() && self.custom_skin.is_none())),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .id("sp-skin-fx")
-                                                            .cursor_pointer()
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.toggle_skin_fx();
-                                                                cx.notify();
-                                                            }))
-                                                            .child(ui::chip(if self.fx_enabled { "音频律动：开" } else { "音频律动：关" }, t, self.fx_enabled)),
-                                                    ),
-                                            ),
-                                    )
-                                    .child(div().flex().flex_wrap().gap(px(10.0)).children(skin_tiles))
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .justify_between()
-                                            .flex_wrap()
-                                            .gap_2()
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap(px(6.0))
-                                                    .child(div().mr(px(4.0)).text_size(px(12.0)).text_color(t.text_muted).child("皮肤不透明度"))
-                                                    .children([40u8, 60, 70, 85, 100].iter().map(|opacity| {
-                                                        let value = *opacity;
-                                                        div()
-                                                            .id(SharedString::from(format!("sp-opacity-{value}")))
-                                                            .cursor_pointer()
-                                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                                this.set_skin_opacity(value);
-                                                                cx.notify();
-                                                            }))
-                                                            .child(ui::chip(format!("{value}%"), t, self.skin_opacity == value))
-                                                    })),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(
-                                                        ui::button("sp-custom", "自定义图片", t, ui::ButtonKind::Secondary)
-                                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                                this.choose_custom_skin(cx);
-                                                                cx.notify();
-                                                            })),
-                                                    )
-                                                    .when(self.custom_skin.is_some(), |s| {
-                                                        s.child(
-                                                            ui::button("sp-custom-clear", "清除图片", t, ui::ButtonKind::Ghost)
-                                                                .on_click(cx.listener(|this, _, _, cx| {
-                                                                    this.clear_custom_skin();
-                                                                    cx.notify();
-                                                                })),
-                                                        )
-                                                    }),
-                                            ),
-                                    ),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-
     fn render_quick_search_modal(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
         let solid_card = gpui::Rgba { r: t.bg_elevated.r, g: t.bg_elevated.g, b: t.bg_elevated.b, a: 1.0 };
@@ -9976,11 +9087,6 @@ impl MainWindow {
                 .priority(85),
             );
         }
-        if self.skin_picker_open {
-            root = root.child(
-                deferred(self.render_skin_picker_modal(cx)).priority(76),
-            );
-        }
         if self.quick_search_open {
             root = root.child(
                 deferred(self.render_quick_search_modal(cx)).priority(88),
@@ -10701,8 +9807,6 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_quit))
-            .child(self.render_background_art(cx))
-            .child(self.render_visual_fx())
             // Original root shell: h-3 (12px) top drag spacer, then flex-1 row [Sidebar + main].
             // Titlebar and floating PlayerBar are absolute overlays outside layout flow.
             .child(with_window_drag(

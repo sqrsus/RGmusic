@@ -43,7 +43,6 @@ pub enum CoreEvent {
     ScanProgress { target: EventTarget, payload: Value },
     LibraryChanged { target: EventTarget, payload: Value },
     DownloadProgress(Value),
-    FxSpectrum { target: EventTarget, payload: Value },
     QualityFallback(Value),
     QqSessionExpired,
     UpdateAvailable(Value),
@@ -71,7 +70,6 @@ impl CoreEvent {
             CoreEvent::ScanProgress { .. } => "scan://progress",
             CoreEvent::LibraryChanged { .. } => "library://changed",
             CoreEvent::DownloadProgress(_) => "download://progress",
-            CoreEvent::FxSpectrum { .. } => "fx://spectrum",
             CoreEvent::QualityFallback(_) => "player://quality-fallback",
             CoreEvent::QqSessionExpired => "qq://session-expired",
             CoreEvent::UpdateAvailable(_) => "update://available",
@@ -97,7 +95,6 @@ impl CoreEvent {
             CoreEvent::ScanProgress { .. } => "scan://progress",
             CoreEvent::LibraryChanged { .. } => "library://changed",
             CoreEvent::DownloadProgress(_) => "download://progress",
-            CoreEvent::FxSpectrum { .. } => "fx://spectrum",
             CoreEvent::QualityFallback(_) => "player://quality-fallback",
             CoreEvent::QqSessionExpired => "qq://session-expired",
             CoreEvent::UpdateAvailable(_) => "update://available",
@@ -118,7 +115,6 @@ impl CoreEvent {
         match self {
             CoreEvent::ScanProgress { target, .. }
             | CoreEvent::LibraryChanged { target, .. }
-            | CoreEvent::FxSpectrum { target, .. }
             | CoreEvent::DlyricsState { target, .. }
             | CoreEvent::Raw { target, .. } => *target,
             _ => EventTarget::Broadcast,
@@ -143,7 +139,6 @@ impl CoreEvent {
             | CoreEvent::LanguageChanged(v) => v.clone(),
             CoreEvent::ScanProgress { payload, .. }
             | CoreEvent::LibraryChanged { payload, .. }
-            | CoreEvent::FxSpectrum { payload, .. }
             | CoreEvent::DlyricsState { payload, .. }
             | CoreEvent::Raw { payload, .. } => payload.clone(),
             CoreEvent::QqSessionExpired | CoreEvent::TrayChanged => Value::Null,
@@ -160,7 +155,6 @@ impl CoreEvent {
             "scan://progress" => CoreEvent::ScanProgress { target, payload },
             "library://changed" => CoreEvent::LibraryChanged { target, payload },
             "download://progress" => CoreEvent::DownloadProgress(payload),
-            "fx://spectrum" => CoreEvent::FxSpectrum { target, payload },
             "player://quality-fallback" => CoreEvent::QualityFallback(payload),
             "qq://session-expired" => CoreEvent::QqSessionExpired,
             "update://available" => CoreEvent::UpdateAvailable(payload),
@@ -198,7 +192,7 @@ impl EventBus {
 
     pub fn subscribe(&self) -> Receiver<Arc<CoreEvent>> {
         // Bounded fan-out so a stalled subscriber cannot grow memory without
-        // bound; real-time state (player://state, fx://spectrum, ...) is
+        // bound; real-time state (player://state, ...) is
         // available through `latest()` for frame-based polling.
         let (tx, rx) = async_channel::bounded(2048);
         self.subscribers.lock().push(tx);
@@ -282,11 +276,11 @@ mod tests {
     fn latest_only_snapshot_does_not_fan_out() {
         let bus = EventBus::new();
         let rx = bus.subscribe();
-        bus.publish_latest("fx://spectrum", json!({ "bands": [0.5] }));
+        bus.publish_latest("test://latest", json!({ "bands": [0.5] }));
         assert!(rx.try_recv().is_err());
-        assert_eq!(bus.latest("fx://spectrum").unwrap()["bands"][0], 0.5);
+        assert_eq!(bus.latest("test://latest").unwrap()["bands"][0], 0.5);
         assert_eq!(
-            bus.latest_with("fx://spectrum", |v| v["bands"][0].as_f64().unwrap()),
+            bus.latest_with("test://latest", |v| v["bands"][0].as_f64().unwrap()),
             Some(0.5)
         );
     }

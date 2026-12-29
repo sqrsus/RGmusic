@@ -531,13 +531,6 @@ impl CoreService {
         });
     }
 
-    pub fn fx_set_enabled(&self, enabled: bool) {
-        self.run_unit(false, move |core| {
-            rgmusic_core::api::fx_set_enabled(&core, enabled);
-            Ok(if enabled { "音效已开启" } else { "音效已关闭" }.into())
-        });
-    }
-
     pub fn cache_dir_get(&self) {
         self.run_value("cache_dir", None, |core| {
             pollster::block_on(rgmusic_core::api::get_cache_dir(&core))

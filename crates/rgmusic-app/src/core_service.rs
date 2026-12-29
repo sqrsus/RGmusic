@@ -170,7 +170,6 @@ pub enum CoreSignal {
         files: u64,
     },
     #[cfg_attr(not(windows), allow(dead_code))]
-    SkinImagePrepared(String),
     ActionDone(String),
     LyricCandidates {
         track_id: i64,
@@ -681,24 +680,6 @@ impl CoreService {
     pub fn snapshot(&self) -> Option<rgmusic_core::engine::PlayStateSnapshot> {
         self.core.engine.snapshot()
     }
-    /// Latest FFT band snapshot for frame-based polling (no event fan-out).
-    /// Projects the JSON snapshot in place instead of cloning the whole Value.
-    pub fn latest_spectrum(&self) -> Option<Vec<f32>> {
-        self.core.events.latest_with("fx://spectrum", |value| {
-            let bands = value.get("bands")?.as_array()?;
-            Some(
-                bands
-                    .iter()
-                    .filter_map(|v| v.as_f64())
-                    .map(|v| v as f32)
-                    .collect(),
-            )
-        })?
-    }
-    pub fn set_fx_enabled(&self, enabled: bool) {
-        self.core.engine.fx.set_enabled(enabled);
-    }
-
     /// Tell background producers (FFT analysis, scan/download progress fan-out)
     /// that the main window cannot consume updates right now. Used while the
     /// window is hidden to the tray, so background CPU and allocation churn drop
@@ -1673,36 +1654,6 @@ impl CoreService {
     }
 
     #[cfg_attr(not(windows), allow(dead_code))]
-    pub fn prepare_skin_image_async(&self, path: String) {
-        let core = self.core.clone();
-        let tx = self.signal_tx.clone();
-        spawn_task(move || {
-            match pollster::block_on(rgmusic_core::api::skin::prepare_skin_image(
-                &core, path,
-            )) {
-                Ok(dest) => {
-                    let _ = tx.send_blocking(CoreSignal::SkinImagePrepared(dest));
-                }
-                Err(message) => {
-                    let _ = tx.send_blocking(CoreSignal::Error(message));
-                }
-            }
-        });
-    }
-
-    /// Delete a superseded custom-skin copy from `$APPDATA/skins/` on the task
-    /// pool; core refuses paths outside that directory.
-    pub fn remove_skin_image_async(&self, path: String) {
-        let core = self.core.clone();
-        spawn_task(move || {
-            if let Err(message) =
-                pollster::block_on(rgmusic_core::api::skin::remove_skin_image(&core, path))
-            {
-                log::warn!("[skin] remove custom skin copy failed: {message}");
-            }
-        });
-    }
-
     pub fn update_tags_async(&self, req: rgmusic_core::api::UpdateTrackTagsReq) {
         let core = self.core.clone();
         let tx = self.signal_tx.clone();

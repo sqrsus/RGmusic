@@ -12,7 +12,6 @@ use std::time::Duration;
 
 use rodio::Source;
 
-use crate::fx::FxShared;
 
 pub const BAND_FREQS: [f64; 10] = [
     31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
@@ -165,7 +164,7 @@ impl EqShared {
 }
 
 /// 包裹 rodio 音源的 10 段均衡器 + 前置增益/ReplayGain/软限幅 + WSOLA 变速不变调，
-/// 同时负责播放位置统计（供进度条/SMTC 使用）与皮肤律动采样分接（FxShared，见 fx.rs）
+/// 同时负责播放位置统计（供进度条/SMTC 使用）。
 pub struct EqSource<S> {
     inner: S,
     /// 底层解码器的真实声道数（5.1 全景声为 6，7.1 为 8）
@@ -190,9 +189,6 @@ pub struct EqSource<S> {
     out_frames: u64,
     base_ms: f64,
     pos_ms: Arc<AtomicU64>,
-    fx: Option<Arc<FxShared>>,
-    /// 当前帧（跨声道）样本和，帧满时取均值推入 fx
-    frame_sum: f32,
 }
 
 impl<S: Source> EqSource<S> {
@@ -231,18 +227,9 @@ impl<S: Source> EqSource<S> {
             out_frames: 0,
             base_ms,
             pos_ms,
-            fx: None,
-            frame_sum: 0.0,
         };
         s.refresh();
         s
-    }
-
-    /// 挂接皮肤律动采样分接（分析的是 EQ 后的实际输出）
-    pub fn with_fx(mut self, fx: Arc<FxShared>) -> Self {
-        fx.set_rate(self.sr);
-        self.fx = Some(fx);
-        self
     }
 
     fn refresh(&mut self) {
@@ -253,9 +240,6 @@ impl<S: Source> EqSource<S> {
             self.sr = cur_sr;
             self.wsola
                 .reconfigure_if_needed(cur_sr_u32.max(8_000), self.channels);
-            if let Some(fx) = &self.fx {
-                fx.set_rate(cur_sr);
-            }
         }
         let v = self.shared.version.load(Ordering::Acquire);
         if v != self.ver || sr_changed {
@@ -431,15 +415,9 @@ impl<S: Source> EqSource<S> {
         } else {
             x
         };
-        self.frame_sum += out;
         self.cur += 1;
         if self.cur >= self.channels {
             self.cur = 0;
-            // 帧满：声道平均 → 单声道样本推给律动分析（音频线程安全：无锁无分配）
-            if let Some(fx) = &self.fx {
-                fx.push(self.frame_sum / self.channels as f32);
-            }
-            self.frame_sum = 0.0;
             self.src_frames += src_delta;
             self.out_frames += 1;
             // 每 256 帧更新一次 pos_ms（约 5ms 粒度），避免音频线程每秒 44k~192k 次原子写
@@ -488,7 +466,6 @@ impl<S: Source> Source for EqSource<S> {
         self.out_frames = 0;
         self.cur = 0;
         self.pending_r = None;
-        self.frame_sum = 0.0;
         self.wsola.reset();
         self.wsola_was_active = false;
         for ch in &mut self.states {

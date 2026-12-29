@@ -12,7 +12,6 @@ mod desktop_lyrics;
 mod online;
 mod main_window;
 mod play_session;
-mod texture_cache;
 mod theme;
 mod ui;
 mod window_state;

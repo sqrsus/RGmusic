@@ -48,147 +48,10 @@ impl ThemeStyle {
     pub const ALL: [Self; 3] = [Self::Standard, Self::Skeuo, Self::Liquid];
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Skin {
-    Starry,
-    Aurora,
-    Sunset,
-    Ink,
-    Neon,
-    Forest,
-    Snow,
-    Desert,
-    Sakura,
-    Abyss,
-    Wheat,
-    Firefly,
-    Vinyl,
-    XmasNight,
-    XmasHearth,
-}
-
-impl Skin {
-    pub const ALL: [Self; 15] = [
-        Self::Starry,
-        Self::Aurora,
-        Self::Sunset,
-        Self::Ink,
-        Self::Neon,
-        Self::Forest,
-        Self::Snow,
-        Self::Desert,
-        Self::Sakura,
-        Self::Abyss,
-        Self::Wheat,
-        Self::Firefly,
-        Self::Vinyl,
-        Self::XmasNight,
-        Self::XmasHearth,
-    ];
-
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Starry => "starry",
-            Self::Aurora => "aurora",
-            Self::Sunset => "sunset",
-            Self::Ink => "ink",
-            Self::Neon => "neon",
-            Self::Forest => "forest",
-            Self::Snow => "snow",
-            Self::Desert => "desert",
-            Self::Sakura => "sakura",
-            Self::Abyss => "abyss",
-            Self::Wheat => "wheat",
-            Self::Firefly => "firefly",
-            Self::Vinyl => "vinyl",
-            Self::XmasNight => "xmas-night",
-            Self::XmasHearth => "xmas-hearth",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Starry => "星夜",
-            Self::Aurora => "极光",
-            Self::Sunset => "晚霞",
-            Self::Ink => "水墨",
-            Self::Neon => "霓虹",
-            Self::Forest => "晨林",
-            Self::Snow => "初雪",
-            Self::Desert => "大漠",
-            Self::Sakura => "樱雨",
-            Self::Abyss => "深海",
-            Self::Wheat => "麦浪",
-            Self::Firefly => "萤火",
-            Self::Vinyl => "黑胶",
-            Self::XmasNight => "圣诞夜",
-            Self::XmasHearth => "暖冬壁炉",
-        }
-    }
-
-    pub fn description(self) -> &'static str {
-        match self {
-            Self::Starry => "静谧深蓝 · 山月相伴",
-            Self::Aurora => "寒夜雪原 · 光幕流动",
-            Self::Sunset => "海面落日 · 云霞归鸟",
-            Self::Ink => "远山淡影 · 留白朱砂",
-            Self::Neon => "合成波 · 网格都市",
-            Self::Forest => "雾中林线 · 斜阳流萤",
-            Self::Snow => "冬日暮雪 · 灯火可亲",
-            Self::Desert => "长河落日 · 沙丘驼影",
-            Self::Sakura => "春山樱雪 · 落英缤纷",
-            Self::Abyss => "光柱入海 · 鲸游深蓝",
-            Self::Wheat => "金色麦田 · 暮色四合",
-            Self::Firefly => "夏夜塘畔 · 流萤点点",
-            Self::Vinyl => "聆听室 · 唱片与频谱",
-            Self::XmasNight => "冬夜雪村 · 圣诞树与雪橇",
-            Self::XmasHearth => "烛火红丝绒 · 雪窗与壁炉",
-        }
-    }
-
-    /// ARGB start/end used for the GPUI background approximation.
-    pub fn colors(self) -> (u32, u32) {
-        match self {
-            Self::Starry => (0x080d28ff, 0x2c3a6eff),
-            Self::Aurora => (0x040b18ff, 0x0d3542ff),
-            Self::Sunset => (0x2a1545ff, 0xf3aa84ff),
-            Self::Ink => (0xf5f1e6ff, 0xd9cfb8ff),
-            Self::Neon => (0x0c0322ff, 0x4c1168ff),
-            Self::Forest => (0xf2eecfff, 0x8fbe9bff),
-            Self::Snow => (0x1c2740ff, 0xcfd9eaff),
-            Self::Desert => (0xf6c47aff, 0x8c4a2fff),
-            Self::Sakura => (0xffe3eeff, 0xf4a7c0ff),
-            Self::Abyss => (0x02121fff, 0x0a4a63ff),
-            Self::Wheat => (0xf5d98aff, 0xb8742fff),
-            Self::Firefly => (0x0b1a24ff, 0x2c5a4aff),
-            Self::Vinyl => (0x1b1512ff, 0x5b3a2aff),
-            Self::XmasNight => (0x0b1730ff, 0x2c4a6aff),
-            Self::XmasHearth => (0x2a1410ff, 0x7a3a24ff),
-        }
-    }
-
-    /// Whether this skin has a dedicated audio-reactive accent design.
-    /// `Vinyl` reproduces the legacy 36-band spectrum + ripple motif;
-    /// other skins share a subtle ambient pulse.
-    pub fn supports_fx(self) -> bool {
-        matches!(self, Self::Vinyl | Self::Neon | Self::Aurora | Self::Firefly)
-    }
-
-    pub fn preferred_kind(self) -> ThemeKind {
-        match self {
-            Self::Ink | Self::Forest | Self::Sakura | Self::Wheat | Self::Desert => {
-                ThemeKind::Light
-            }
-            _ => ThemeKind::Dark,
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct Theme {
     pub kind: ThemeKind,
     pub style: ThemeStyle,
-    pub skin: Option<Skin>,
     pub accent_custom: Option<u32>,
     pub bg: Rgba,
     pub bg_soft: Rgba,
@@ -209,26 +72,11 @@ pub struct Theme {
     pub danger: Rgba,
 }
 
-fn default_skin_opacity() -> u8 {
-    70
-}
-
-fn default_true() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppearancePrefs {
     pub kind: ThemeKind,
     pub style: ThemeStyle,
-    pub skin: Option<Skin>,
     pub accent: Option<u32>,
-    #[serde(default)]
-    pub custom_skin: Option<String>,
-    #[serde(default = "default_skin_opacity")]
-    pub skin_opacity: u8,
-    #[serde(default = "default_true")]
-    pub fx_enabled: bool,
 }
 
 impl Default for AppearancePrefs {
@@ -236,11 +84,7 @@ impl Default for AppearancePrefs {
         Self {
             kind: ThemeKind::Light,
             style: ThemeStyle::Standard,
-            skin: None,
             accent: None,
-            custom_skin: None,
-            skin_opacity: default_skin_opacity(),
-            fx_enabled: true,
         }
     }
 }
@@ -283,16 +127,12 @@ fn prefs_path() -> PathBuf {
 impl Theme {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn standard(kind: ThemeKind) -> Self {
-        Self::new(kind, ThemeStyle::Standard, None)
+        Self::new(kind, ThemeStyle::Standard)
     }
 
-    pub fn new(kind: ThemeKind, style: ThemeStyle, skin: Option<Skin>) -> Self {
+    pub fn new(kind: ThemeKind, style: ThemeStyle) -> Self {
         let mut theme = Self::palette(kind, style);
         theme.style = style;
-        theme.skin = skin;
-        if let Some(skin) = skin {
-            theme = theme.skin_surfaces(skin);
-        }
         theme
     }
 
@@ -301,7 +141,6 @@ impl Theme {
             ThemeStyle::Skeuo if kind == ThemeKind::Light => Self {
                 kind,
                 style,
-                skin: None,
                 accent_custom: None,
                 bg: rgb(0xece3d2),
                 bg_soft: rgb(0xe3d8c3),
@@ -324,7 +163,6 @@ impl Theme {
             ThemeStyle::Skeuo => Self {
                 kind,
                 style,
-                skin: None,
                 accent_custom: None,
                 bg: rgb(0x1d1814),
                 bg_soft: rgb(0x29221c),
@@ -347,7 +185,6 @@ impl Theme {
             ThemeStyle::Liquid if kind == ThemeKind::Light => Self {
                 kind,
                 style,
-                skin: None,
                 accent_custom: None,
                 bg: rgb(0xedf5ff),
                 bg_soft: rgba(0xffffff66),
@@ -370,7 +207,6 @@ impl Theme {
             ThemeStyle::Liquid => Self {
                 kind,
                 style,
-                skin: None,
                 accent_custom: None,
                 bg: rgb(0x08111d),
                 bg_soft: rgba(0xffffff0a),
@@ -401,7 +237,6 @@ impl Theme {
             ThemeKind::Light => Self {
                 kind,
                 style: ThemeStyle::Standard,
-                skin: None,
                 accent_custom: None,
                 bg: rgb(0xeef1f7),
                 bg_soft: rgba(0x2b35460e),
@@ -424,7 +259,6 @@ impl Theme {
             ThemeKind::Dark => Self {
                 kind,
                 style: ThemeStyle::Standard,
-                skin: None,
                 accent_custom: None,
                 bg: rgb(0x0f0c09),
                 bg_soft: rgba(0xf3ede30d),
@@ -447,37 +281,8 @@ impl Theme {
         }
     }
 
-    fn skin_surfaces(mut self, skin: Skin) -> Self {
-        let light = matches!(self.kind, ThemeKind::Light);
-        self.bg = rgba(0x00000000);
-        if light {
-            self.bg_sidebar = rgba(0xffffffb8);
-            self.bg_player = rgba(0xffffffd0);
-            self.bg_elevated = rgba(0xffffffd9);
-            self.bg_soft = rgba(0xffffff66);
-            self.bg_hover = rgba(0xffffff66);
-        } else {
-            self.bg_sidebar = rgba(0x0b0e14c4);
-            self.bg_player = rgba(0x12151bd0);
-            self.bg_elevated = rgba(0x1b1f27d9);
-            self.bg_soft = rgba(0xffffff12);
-            self.bg_hover = rgba(0xffffff14);
-        }
-        self.skin = Some(skin);
-        self
-    }
-
     pub fn with_style(self, style: ThemeStyle) -> Self {
-        let mut next = Self::new(self.kind, style, self.skin);
-        if let Some(accent) = self.accent_custom {
-            next = next.with_accent(accent);
-        }
-        next
-    }
-
-    pub fn with_skin(self, skin: Option<Skin>) -> Self {
-        let kind = skin.map(Skin::preferred_kind).unwrap_or(self.kind);
-        let mut next = Self::new(kind, self.style, skin);
+        let mut next = Self::new(self.kind, style);
         if let Some(accent) = self.accent_custom {
             next = next.with_accent(accent);
         }
@@ -501,12 +306,7 @@ impl Theme {
 
     /// Recompute the style's default accent and clear the custom override.
     pub fn reset_accent(self) -> Self {
-        let mut base = Self::palette(self.kind, self.style);
-        base.skin = self.skin;
-        if self.skin.is_some() {
-            base = base.skin_surfaces(self.skin.unwrap());
-        }
-        base
+        Self::palette(self.kind, self.style)
     }
 
     pub fn is_standard(&self) -> bool {
@@ -521,21 +321,12 @@ impl Theme {
         self.style == ThemeStyle::Liquid
     }
 
-    /// Translucent scrim laid over skin artwork to keep foreground panels legible.
-    pub fn skin_scrim(&self) -> Rgba {
-        if self.kind == ThemeKind::Light {
-            rgba(0xfff8f0aa)
-        } else {
-            rgba(0x080c1499)
-        }
-    }
-
     pub fn toggle(&self) -> Self {
         let kind = match self.kind {
             ThemeKind::Light => ThemeKind::Dark,
             ThemeKind::Dark => ThemeKind::Light,
         };
-        let mut next = Self::new(kind, self.style, self.skin);
+        let mut next = Self::new(kind, self.style);
         if let Some(accent) = self.accent_custom {
             next = next.with_accent(accent);
         }
@@ -544,7 +335,7 @@ impl Theme {
 
     /// Opaque surfaces for the compact mini player. In light mode these match
     /// the original compact card (#f7f9fe) and lyric strip (#ebeef4); dark mode
-    /// uses opaque theme tones so skins and translucent accents never bleed through.
+    /// uses opaque theme tones for compact-player legibility.
     pub fn mini_surface(&self) -> Rgba {
         if matches!(self.kind, ThemeKind::Light) {
             rgb(0xf7f9fe)
@@ -562,14 +353,7 @@ impl Theme {
     }
 
     pub fn background(&self) -> Background {
-        if let Some(skin) = self.skin {
-            let (from, to) = skin.colors();
-            linear_gradient(
-                135.0,
-                linear_color_stop(rgba(from), 0.0),
-                linear_color_stop(rgba(to), 1.0),
-            )
-        } else if self.is_standard() {
+        if self.is_standard() {
             // Original DynamicBackdrop: backdrop-1 -> backdrop-2 (60%) -> bg (100%).
             let (b1, b2) = if self.kind == ThemeKind::Light {
                 (rgba(0xe7ecf4ff), rgba(0xeef1f7ff))
@@ -627,13 +411,7 @@ impl Theme {
     /// Track-panel glass surface (`.glass.track-panel` in standard theme).
     pub fn card_glass(&self) -> Rgba {
         if self.is_standard() {
-            if self.skin.is_some() {
-                if self.kind == ThemeKind::Light {
-                    rgba(0xffffff57)
-                } else {
-                    rgba(0x0e0d1242)
-                }
-            } else if self.kind == ThemeKind::Light {
+            if self.kind == ThemeKind::Light {
                 rgba(0x2b354609)
             } else {
                 rgba(0x0d0a0840)
@@ -651,7 +429,7 @@ impl Theme {
 
     pub fn load() -> Self {
         let prefs = AppearancePrefs::load();
-        let mut theme = Self::new(prefs.kind, prefs.style, prefs.skin);
+        let mut theme = Self::new(prefs.kind, prefs.style);
         if let Some(accent) = prefs.accent {
             theme = theme.with_accent(accent);
         }
@@ -659,11 +437,9 @@ impl Theme {
     }
 
     pub fn save(&self) {
-        // Appearance writes used to read+serialize+write appearance.json on the
-        // UI thread on every skin/accent click. Coalesce them onto the persist
-        // worker instead; shutdown still flushes via `flush_all_now`.
-        let (kind, style, skin, accent) =
-            (self.kind, self.style, self.skin, self.accent_custom);
+        // Coalesce appearance writes onto the persist worker instead of touching
+        // appearance.json on the UI thread; shutdown flushes via `flush_all_now`.
+        let (kind, style, accent) = (self.kind, self.style, self.accent_custom);
         crate::async_persist::submit(
             "appearance",
             std::time::Duration::from_millis(80),
@@ -671,7 +447,6 @@ impl Theme {
                 AppearancePrefs::update(|prefs| {
                     prefs.kind = kind;
                     prefs.style = style;
-                    prefs.skin = skin;
                     prefs.accent = accent;
                 });
             },
@@ -760,14 +535,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn all_styles_and_skins_are_distinct() {
+    fn all_styles_are_distinct() {
         assert_eq!(ThemeStyle::ALL.len(), 3);
-        assert_eq!(Skin::ALL.len(), 15);
-        let keys: std::collections::HashSet<&str> = Skin::ALL.iter().map(|s| s.key()).collect();
-        assert_eq!(keys.len(), 15);
         for style in ThemeStyle::ALL {
             for kind in [ThemeKind::Light, ThemeKind::Dark] {
-                let theme = Theme::new(kind, style, None);
+                let theme = Theme::new(kind, style);
                 assert_eq!(theme.style, style);
                 assert_eq!(theme.kind, kind);
                 assert!(theme.r_md() > px(0.0));
@@ -776,30 +548,20 @@ mod tests {
     }
 
     #[test]
-    fn style_and_skin_switch_preserves_custom_accent() {
+    fn style_switch_preserves_custom_accent() {
         let theme = Theme::standard(ThemeKind::Light).with_accent(0xd77f95ff);
-        let switched = theme.with_style(ThemeStyle::Liquid).with_skin(Some(Skin::Vinyl));
+        let switched = theme.with_style(ThemeStyle::Liquid);
         assert_eq!(switched.accent_custom, Some(0xd77f95ff));
         assert_eq!(switched.style, ThemeStyle::Liquid);
-        assert_eq!(switched.skin, Some(Skin::Vinyl));
-        assert_eq!(switched.kind, Skin::Vinyl.preferred_kind());
     }
 
     #[test]
     fn reset_accent_restores_style_default() {
-        let base = Theme::new(ThemeKind::Dark, ThemeStyle::Liquid, None);
+        let base = Theme::new(ThemeKind::Dark, ThemeStyle::Liquid);
         let custom = base.with_accent(0x22d3eeff);
         let reset = custom.reset_accent();
         assert_eq!(reset.accent_custom, None);
         assert_eq!(reset.accent, base.accent);
         assert_eq!(reset.style, ThemeStyle::Liquid);
-    }
-
-    #[test]
-    fn skin_surface_uses_translucent_background() {
-        let themed = Theme::new(ThemeKind::Dark, ThemeStyle::Standard, Some(Skin::Starry));
-        let raw = themed.bg;
-        assert_eq!(raw.a, 0.0);
-        assert!(themed.skin_scrim().a > 0.0);
     }
 }

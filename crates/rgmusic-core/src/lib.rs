@@ -12,7 +12,6 @@ pub mod engine;
 pub mod eq;
 pub mod events;
 pub mod fs_util;
-pub mod fx;
 pub mod host;
 pub mod kugou;
 pub mod library;

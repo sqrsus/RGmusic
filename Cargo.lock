@@ -5345,7 +5345,7 @@ dependencies = [
 
 [[package]]
 name = "rgmusic-app"
-version = "0.7.0"
+version = "0.7.2"
 dependencies = [
  "async-channel",
  "base64 0.22.1",
@@ -5367,7 +5367,7 @@ dependencies = [
 
 [[package]]
 name = "rgmusic-core"
-version = "0.7.0"
+version = "0.7.2"
 dependencies = [
  "aes 0.8.4",
  "async-channel",
@@ -5406,7 +5406,7 @@ dependencies = [
 
 [[package]]
 name = "rgmusic-platform"
-version = "0.7.0"
+version = "0.7.2"
 dependencies = [
  "async-channel",
  "global-hotkey",

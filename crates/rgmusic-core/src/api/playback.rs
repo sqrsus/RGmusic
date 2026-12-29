@@ -331,17 +331,6 @@ pub async fn set_audio_dsp(
     Ok(())
 }
 
-/// 皮肤音频律动开关：前端在律动层挂载/卸载与窗口可见性变化时调用，
-/// 关闭时分析线程空转（每 tick 一次原子读），不空发事件
-pub fn fx_set_enabled(core: &std::sync::Arc<AppCore>, enabled: bool) {
-    core.engine.clone().fx.set_enabled(enabled);
-    #[cfg(debug_assertions)]
-    eprintln!(
-        "[fx] spectrum {}",
-        if enabled { "enabled" } else { "disabled" }
-    );
-}
-
 /// 同步睡眠定时截止时间戳（UTC 毫秒，0 = 取消）：
 /// 交由后端 monitor 线程直接触发停播，确保主窗口隐藏挂起期间睡眠定时依然准时生效
 pub fn sleep_timer_set(core: &std::sync::Arc<AppCore>, deadline_ms: u64) {

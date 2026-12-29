@@ -15,7 +15,6 @@ use serde::Serialize;
 use crate::events::EventBus;
 
 use crate::eq::{EqShared, EqSource};
-use crate::fx::{self, FxShared};
 use crate::smtc::SmtcMsg;
 use crate::wasapi_out;
 
@@ -232,8 +231,6 @@ pub struct Engine {
     device_pref: RwLock<Option<String>>,
     /// WASAPI 独占模式开关（设置项；切换后下一首生效）
     exclusive_enabled: AtomicBool,
-    /// 皮肤律动采样分接（分析线程见 fx.rs；EqSource 分接、前端开关）
-    pub fx: Arc<FxShared>,
     /// 独占会话建立后置位：共享模式的输出流会被系统标记失效，
     /// 回退/切回共享模式播放前需重建输出流
     shared_broken: AtomicBool,
@@ -272,14 +269,7 @@ impl Engine {
                 (s, lat, None)
             }
         };
-        // 皮肤律动：分接器常驻，分析线程在开关打开前空转（每 tick 一次原子读）
-        let fx_shared = Arc::new(FxShared::new());
         let frontend_suspended = Arc::new(AtomicBool::new(false));
-        fx::spawn(
-            events.clone(),
-            frontend_suspended.clone(),
-            fx_shared.clone(),
-        );
         eq.set_speed(speed);
         let init_varispeed = if eq.is_pitch_preserve() { 1.0f32 } else { speed };
         let downloads_dir = app_data.join("downloads");
@@ -337,7 +327,6 @@ impl Engine {
             smtc,
             device_pref: RwLock::new(active_pref),
             exclusive_enabled: AtomicBool::new(false),
-            fx: fx_shared,
             shared_broken: AtomicBool::new(false),
             excl: RwLock::new(None),
             audio_error: Arc::new(Mutex::new(None)),
@@ -526,7 +515,6 @@ impl Engine {
 
     fn wrap_source<S: Source>(&self, src: S, _info: &TrackInfo, ms: u64) -> EqSource<S> {
         EqSource::with_base(src, self.eq.clone(), self.pos_ms.clone(), ms as f64)
-            .with_fx(self.fx.clone())
     }
 
     fn start<S>(&self, src: S, info: TrackInfo) -> Result<(), String>

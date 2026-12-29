@@ -1402,21 +1402,6 @@ impl MainWindow {
                 )
                 .child(
                     ui::button(
-                        "dsp-audio-fx",
-                        if self.fx_enabled { "音效：开" } else { "音效：关" },
-                        t,
-                        ui::ButtonKind::Ghost,
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.fx_enabled = !this.fx_enabled;
-                        if let Some(core) = &this.core {
-                            core.fx_set_enabled(this.fx_enabled);
-                        }
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    ui::button(
                         "settings-trim-mem",
                         "回收内存",
                         t,

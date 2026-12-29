@@ -4,9 +4,7 @@
 
 A native desktop music player built entirely in **Rust + GPUI** — no WebView, no Node toolchain. The playback engine, business core, and UI are all Rust. The shipping release currently targets **Windows x64**, with an overall platform scope of **Windows + Linux** (Linux packaging is planned under P8; macOS is out of scope).
 
-![Release](https://img.shields.io/badge/release-v0.7.0-f0a24a) ![Rust](https://img.shields.io/badge/Rust-1.87%2B-DEA584?logo=rust&logoColor=white) ![GPUI](https://img.shields.io/badge/GPUI-0.3-9CA2F3) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D6) ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
-
-![RGmusic UI Themes Showcase](docs/images/themes-showcase-en.webp)
+![Release](https://img.shields.io/badge/release-v0.7.2-f0a24a) ![Rust](https://img.shields.io/badge/Rust-1.87%2B-DEA584?logo=rust&logoColor=white) ![GPUI](https://img.shields.io/badge/GPUI-0.3-9CA2F3) ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux-0078D6) ![License](https://img.shields.io/badge/license-Apache--2.0-blue)
 
 ## ✨ Features
 
@@ -17,7 +15,7 @@ A native desktop music player built entirely in **Rust + GPUI** — no WebView, 
 | **Pure-Rust Playback Engine** | Zero-FFmpeg decoding via `symphonia` (MP3 / FLAC / WAV / OGG / M4A / AAC / ALAC and fMP4 containers), `O(1)` seeking, seamless local track preloading, 10-band EQ + anti-clipping + WSOLA pitch-preserving speed, **ReplayGain loudness normalization**, hot-swappable output devices, and **Windows WASAPI Exclusive passthrough** |
 | **Multi-Source Library** | Local library (`rayon` parallel incremental scan, folder watcher, built-in tag editor); NetEase / QQ Music / Kugou (search, charts, per-source quality, playback, QR login; NetEase also daily recommendations); Navidrome (connect, search, play, lyrics); WebDAV (multi-server, Basic/Digest auth, directory browsing, streaming cache playback, sidecar lyrics & covers, download-to-library); custom direct-URL sources and downloads for supported online sources |
 | **Word-Synced & Desktop Lyrics** | `.lrc` / embedded tags / `yrc` / `QRC` / `KRC` karaoke, official bilingual translations, auto matching for local tracks; **Now Playing page, Floating Desktop Overlay, Windows Direct2D Taskbar Lyrics** |
-| **Themes & Skins** | **Three UI Themes** (Standard / Skeuomorphic / Liquid Glass) × Light & Dark, custom accent color, **15 built-in skin artworks** (including 36-band FFT Vinyl) + custom image skins, skin opacity & audio-reactivity toggle |
+| **Themes** | **Three UI Themes** (Standard / Skeuomorphic / Liquid Glass) × Light & Dark, custom accent color |
 | **OS Integration & Security** | Windows SMTC / native `RegisterHotKey` global shortcuts (rebindable via key recording in Settings) / system tray / single-instance guard; OS keyring credential storage; **SHA-256 + Ed25519 (`.sig`) verified auto-updater** |
 
 <details>
@@ -32,7 +30,7 @@ A native desktop music player built entirely in **Rust + GPUI** — no WebView, 
 - **Navidrome & Custom Direct URLs (current UI)**: Navidrome supports server connect/credential storage/forget server, search, album and full-library browsing, playback and lyrics. Custom HTTP/HTTPS audio direct URLs can be added and managed as URL sources for immediate playback or saving to a list.
 - **WebDAV Cloud Drive / NAS Music (current UI)**: Configure multiple standard WebDAV servers (e.g. Jianguoyun, Nextcloud, Synology NAS) with Basic or Digest (MD5 / MD5-sess / SHA-256) authentication. Passwords are stored in the OS credential manager (falling back to in-session memory if unavailable); only non-sensitive server metadata is persisted in SQLite. Includes directory browsing with root/up navigation, a 30-second listing cache and HTTP 429 rate-limit notices, streaming play-while-downloading with sequential directory playback, sidecar `.lrc` lyrics (UTF-8 / GB18030), local caching of `cover.jpg`-style folder covers, and authenticated downloads into the library (with tag/cover/lyric embedding and bps bitrate metadata). Redirects (up to 6 hops) preserve the original PROPFIND method and body, keep `Authorization` on same-origin hops, and strip it on cross-origin hops; URLs use single percent-encoding throughout.
 - **Local Library**: SQLite WAL, `mtime`/`size` incremental scan, live folder watcher, embedded tag editing, deduplicated cover cache.
-- **Downloads & Settings (current UI)**: Single-track downloads for NetEase/QQ/Kugou, choosing/opening the download folder and batch playlist downloads are supported and listed in the Downloads page (Navidrome in-app download is unsupported). Settings cover themes/skins, quality, WASAPI exclusive mode and output device, close behavior, auto-update, taskbar lyrics, cache clearing plus cache directory/limit, global hotkey rebinding and sleep timer.
+- **Downloads & Settings (current UI)**: Single-track downloads for NetEase/QQ/Kugou, choosing/opening the download folder and batch playlist downloads are supported and listed in the Downloads page (Navidrome in-app download is unsupported). Settings cover themes, quality, WASAPI exclusive mode and output device, close behavior, auto-update, taskbar lyrics, cache clearing plus cache directory/limit, global hotkey rebinding and sleep timer.
 
 > See [docs/P5-API-MAPPING.md](docs/P5-API-MAPPING.md) for the generated per-API state of the core layer versus the current GPUI UI (`python3 scripts/gen_p5_api_mapping.py`). It separates UI-wired APIs, equivalent entry points, legacy-only APIs and real gaps; online cover fetching and palette extraction are intentionally out of scope.
 - **Verified Updates**: Default update repo is `sqrsus/RGmusic`, overridable via `RGMUSIC_UPDATE_REPO` (`owner/name`).
@@ -62,9 +60,9 @@ A native desktop music player built entirely in **Rust + GPUI** — no WebView, 
 │   │   └── examples/asset_signer.rs  # Offline .sig signer
 │   ├── rgmusic-platform/       # Tray, hotkeys, SMTC, single instance, taskbar lyrics
 │   └── rgmusic-app/            # GPUI desktop shell & UI
-│       ├── assets/               #   Built-in skin artworks & installer icon
+│       ├── assets/               #   Installer icon and brand assets
 │       ├── shaders/              #   Precompiled GPUI shaders (.cso)
-│       └── src/                  #   MainWindow, theme/skins, texture cache, CoreService, settings
+│       └── src/                  #   MainWindow, theme, CoreService, settings
 ├── docs/                         # Migration plan, API mapping & showcase images
 ├── installer/                    # Windows Inno Setup script, build script & release notes
 └── .github/workflows/            # CI (Windows / Linux Cargo checks) & Release (Windows draft build)
@@ -108,11 +106,11 @@ NetEase Cloud Music, QQ Music, and Kugou integrations access each platform solel
 
 ## 📌 Roadmap
 
-- [x] Windows functional closure (Stage A): QQ Music WeChat QR sign-in, custom skin image cleanup and opacity, API mapping governance, removal of unplanned online cover/palette APIs
+- [x] Windows functional closure (Stage A): QQ Music WeChat QR sign-in, API mapping governance, removal of unplanned online cover/palette APIs
 - [ ] Close real gaps (only entries marked `真实缺口` in `docs/P5-API-MAPPING.md`: Linux menu-bar lyrics and a fullscreen toggle)
 - [ ] Windows real-machine / release-candidate verification and Inno Setup install/upgrade walkthrough (Stage B, deferred)
 - [ ] Linux windows, desktop lyrics & packaging (P8, Linux only; no macOS)
-- [x] Three UI themes and 15 built-in skin artworks (P6)
+- [x] Three UI themes (P6)
 - [x] Full GPUI migration and Windows Cargo / Inno Setup release pipeline (P7)
 
 ## 📄 License
