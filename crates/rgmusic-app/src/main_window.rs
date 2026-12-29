@@ -44,7 +44,7 @@ use crate::desktop_lyrics::{self, DesktopLyricsShared, DesktopLyricsView};
 use crate::demo::{demo_data, from_tracks, LibraryData, UiTrack};
 use crate::online::{OnlineCard, OnlineSection, OnlineSource, OnlineTrack};
 use crate::play_session::{self, PlaySession};
-use crate::theme::{Theme, ThemeKind, ThemeStyle};
+use crate::theme::{self, LayoutMetrics, Theme, ThemeKind, ThemeStyle};
 use crate::ui;
 use crate::ui::text_input::TextInput;
 use crate::window_state::{self, WindowGeometry};
@@ -281,6 +281,7 @@ pub struct MainWindow {
     _hotkeys: Option<Arc<rgmusic_platform::hotkeys::HotkeyService>>,
     media_tx: Sender<MediaMsg>,
     media_tick: u32,
+    viewport_width: Cell<f32>,
     progress_bounds: Rc<Cell<Bounds<gpui::Pixels>>>,
     volume_bounds: Rc<Cell<Bounds<gpui::Pixels>>>,
     dragging_progress: bool,
@@ -819,6 +820,7 @@ impl MainWindow {
             _hotkeys: hotkeys,
             media_tx: media_tx.clone(),
             media_tick: 0,
+            viewport_width: Cell::new(1180.0),
             progress_bounds: Rc::new(Cell::new(Bounds::default())),
             volume_bounds: Rc::new(Cell::new(Bounds::default())),
             dragging_progress: false,
@@ -3892,6 +3894,26 @@ impl MainWindow {
             .into_any_element()
     }
 
+    fn layout(&self) -> LayoutMetrics {
+        theme::layout_metrics(self.viewport_width.get(), self.sidebar_open)
+    }
+
+    /// Stable key for the current page so entrance transitions replay when
+    /// the user navigates between sections.
+    fn page_key(&self) -> String {
+        match &self.nav {
+            Nav::Library => "library".to_string(),
+            Nav::NowPlaying => "now-playing".to_string(),
+            Nav::Online => format!("online-{}", self.online_source.short()),
+            Nav::Sources => "sources".to_string(),
+            Nav::Downloads => "downloads".to_string(),
+            Nav::Favorites => "favorites".to_string(),
+            Nav::Recent => "recent".to_string(),
+            Nav::Settings => "settings".to_string(),
+            Nav::Playlist(id) => format!("playlist-{id}"),
+        }
+    }
+
     /// Original `Titlebar.tsx` (standard): absolute top-right 3 × 44×36 buttons,
     /// no logo / title text / bottom border.
     fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -3991,9 +4013,10 @@ impl MainWindow {
                 .rounded(px(12.0))
                 .border_1()
                 .border_color(rgba(0x00000000))
-                .text_size(px(13.5))
+                .text_size(t.fs_body())
                 .when(active, |s| s.font_weight(FontWeight::SEMIBOLD))
                 .bg(if active { t.accent_weak() } else { rgba(0x00000000) })
+                .when(active, |s| s.border_color(t.accent_soft))
                 .text_color(if active { t.text } else { t.text_secondary })
                 .cursor_pointer()
                 .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
@@ -4022,7 +4045,7 @@ impl MainWindow {
                             .w(px(3.0))
                             .h(px(20.0))
                             .rounded_full()
-                            .bg(t.accent),
+                            .bg(t.brand_gradient()),
                     )
                 })
                 .child(
@@ -4039,7 +4062,7 @@ impl MainWindow {
                 row = row.child(
                     div()
                         .ml_auto()
-                        .text_size(px(11.5))
+                        .text_size(t.fs_caption())
                         .text_color(t.text_muted)
                         .child(format!("{count}")),
                 );
@@ -4056,6 +4079,8 @@ impl MainWindow {
                 .flex()
                 .items_center()
                 .justify_center()
+                .border_1()
+                .border_color(if active { t.accent_soft } else { rgba(0x00000000) })
                 .bg(if active { t.accent_weak() } else { rgba(0x00000000) })
                 .text_color(if active { t.accent } else { t.text_secondary })
                 .cursor_pointer()
@@ -4129,8 +4154,9 @@ impl MainWindow {
 
     fn render_sidebar(&self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let m = self.layout();
         let expanded = self.sidebar_open;
-        let logo = self.brand_logo(if expanded { 42.0 } else { 34.0 });
+        let logo = self.brand_logo(if expanded && !m.compact { 40.0 } else { 34.0 });
 
         let brand: AnyElement = if expanded {
             div()
@@ -4139,7 +4165,7 @@ impl MainWindow {
                 .gap(px(12.0))
                 .px(px(10.0))
                 .pt(px(8.0))
-                .pb(px(24.0))
+                .pb(px(22.0))
                 .child(logo)
                 .child(with_window_drag(
                     div()
@@ -4147,17 +4173,19 @@ impl MainWindow {
                         .min_w(px(0.0))
                         .flex()
                         .flex_col()
-                        .gap(px(2.0))
+                        .gap(px(1.0))
                         .child(
                             div()
-                                .text_size(px(15.0))
+                                .text_size(if m.compact { t.fs_subtitle() } else { t.fs_heading() })
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(t.text)
+                                .whitespace_nowrap()
                                 .child("RustMusic"),
                         )
                         .child(
                             div()
-                                .text_size(px(10.0))
+                                .text_size(t.fs_micro())
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(t.text_muted)
                                 .child("HI-FI PLAYER"),
                         ),
@@ -4215,20 +4243,20 @@ impl MainWindow {
             div()
                 .id("nav-quick-search")
                 .w_full()
-                .h(px(36.0))
-                .mb(px(12.0))
+                .h(px(38.0))
+                .mb(px(14.0))
                 .px(px(12.0))
-                .rounded(px(12.0))
+                .rounded(t.r_md())
                 .flex()
                 .items_center()
                 .gap(px(8.0))
                 .bg(t.shade())
                 .border_1()
                 .border_color(t.border)
-                .text_size(px(12.0))
+                .text_size(t.fs_secondary())
                 .text_color(t.text_muted)
                 .cursor_pointer()
-                .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                .hover(|s| s.bg(t.shade_hover()).border_color(t.accent_soft).text_color(t.text))
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.open_quick_search_modal(window, cx);
                 }))
@@ -4238,9 +4266,9 @@ impl MainWindow {
                     div()
                         .px(px(5.0))
                         .py(px(1.0))
-                        .rounded(px(4.0))
+                        .rounded(px(5.0))
                         .bg(t.shade_strong())
-                        .text_size(px(10.0))
+                        .text_size(t.fs_micro())
                         .text_color(t.text_muted)
                         .child("Ctrl+K"),
                 )
@@ -4288,10 +4316,12 @@ impl MainWindow {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .w(if expanded { px(236.0) } else { px(68.0) })
+            .w(px(m.sidebar_width))
             .h_full()
-            .bg(if t.is_standard() { rgba(0x00000000) } else { t.bg_sidebar })
-            .px(if expanded { px(16.0) } else { px(8.0) })
+            .bg(t.sidebar_background())
+            .border_r_1()
+            .border_color(t.border)
+            .px(if expanded { px(14.0) } else { px(8.0) })
             .pt(px(12.0))
             .child(brand)
             .child(quick_search_btn)
@@ -4315,9 +4345,9 @@ impl MainWindow {
                         .pr(px(12.0))
                         .rounded(px(12.0))
                         .flex_shrink_0()
-                        .bg(if active { t.shade_strong() } else { rgba(0x00000000) })
+                        .bg(if active { t.accent_weak() } else { rgba(0x00000000) })
                         .text_color(if active { t.text } else { t.text_secondary })
-                        .text_size(px(13.0))
+                        .text_size(t.fs_body())
                         .cursor_pointer()
                         .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -4342,7 +4372,7 @@ impl MainWindow {
                         .child(div().flex_1().min_w(px(0.0)).truncate().child(label))
                         .child(
                             div()
-                                .text_size(px(11.0))
+                                .text_size(t.fs_caption())
                                 .text_color(t.text_muted)
                                 .child(format!("{}", p.count)),
                         ),
@@ -4359,7 +4389,7 @@ impl MainWindow {
                         .justify_between()
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(t.fs_caption())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(t.text_muted)
                                 .child("播放列表"),
@@ -4486,15 +4516,15 @@ impl MainWindow {
                                 .flex()
                                 .items_center()
                                 .gap(px(12.0))
-                                .bg(if settings_active { t.shade_strong() } else { rgba(0x00000000) })
+                                .bg(if settings_active { t.accent_weak() } else { rgba(0x00000000) })
                                 .text_color(if settings_active { t.text } else { t.text_secondary })
-                                .text_size(px(13.5))
+                                .text_size(t.fs_body())
                                 .cursor_pointer()
                                 .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.open_settings_page(cx);
                                 }))
-                                .child(icon_svg("settings", 17.0, if settings_active { t.text } else { t.text_secondary }))
+                                .child(icon_svg("settings", 17.0, if settings_active { t.accent } else { t.text_secondary }))
                                 .child("设置"),
                         )
 
@@ -4516,14 +4546,14 @@ impl MainWindow {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(if settings_active { t.shade_strong() } else { rgba(0x00000000) })
+                        .bg(if settings_active { t.accent_weak() } else { rgba(0x00000000) })
                         .text_color(if settings_active { t.text } else { t.text_secondary })
                         .cursor_pointer()
                         .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.open_settings_page(cx);
                         }))
-                        .child(icon_svg("settings", 17.0, if settings_active { t.text } else { t.text_secondary })),
+                        .child(icon_svg("settings", 17.0, if settings_active { t.accent } else { t.text_secondary })),
                 )
                 .child(
                     div()
@@ -4668,7 +4698,8 @@ impl MainWindow {
                                     .flex()
                                     .items_center()
                                     .gap(px(5.0))
-                                    .text_size(px(11.0))
+                                    .text_size(t.fs_caption())
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.text_muted)
                                     .child(icon_svg(icon, 12.0, t.accent))
                                     .child(label),
@@ -4680,14 +4711,14 @@ impl MainWindow {
                                     .gap(px(12.0))
                                     .child(
                                         div()
-                                            .text_size(px(28.0))
-                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_size(t.fs_display())
+                                            .font_weight(FontWeight::BOLD)
                                             .text_color(t.text)
                                             .child(t_name),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(t.fs_secondary())
                                             .text_color(t.text_secondary)
                                             .child(subtitle),
                                     ),
@@ -4723,11 +4754,62 @@ impl MainWindow {
             .into_any_element()
     }
 
+    fn render_library_sort_controls(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let mut group = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(div().w(px(1.0)).h(px(14.0)).mx(px(4.0)).bg(t.border))
+            .child(
+                div()
+                    .mr(px(2.0))
+                    .text_size(t.fs_caption())
+                    .text_color(t.text_muted)
+                    .child("排序"),
+            );
+        for (mode, label, id) in [
+            (SortMode::Default, "默认", "lib-sort-def"),
+            (SortMode::Title, "标题", "lib-sort-title"),
+            (SortMode::Artist, "歌手", "lib-sort-artist"),
+            (SortMode::Duration, "时长", "lib-sort-dur"),
+        ] {
+            let selected = self.sort == mode;
+            group = group.child(
+                div()
+                    .id(id)
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .text_size(t.fs_caption())
+                    .bg(if selected {
+                        t.accent_weak()
+                    } else {
+                        rgba(0x00000000)
+                    })
+                    .text_color(if selected {
+                        t.accent_strong()
+                    } else {
+                        t.text_secondary
+                    })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(t.shade_hover()))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.sort = mode;
+                        cx.notify();
+                    }))
+                    .child(label),
+            );
+        }
+        group.into_any_element()
+    }
+
     fn render_library_header(&self, cx: &mut Context<Self>) -> AnyElement {
         if let Some(detail) = &self.library_detail {
             return self.render_library_detail_header(detail, cx);
         }
         let t = self.theme;
+        let m = self.layout();
         let filtered = self.filtered_indices();
         let count = filtered.len();
         let first_index = filtered.first().copied();
@@ -4778,7 +4860,7 @@ impl MainWindow {
             .flex()
             .flex_col()
             .child(
-                // Row 1: eyebrow + 28px EXTRA_BOLD title on left, 导入 on right.
+                // Row 1: eyebrow + display title on left, 导入 on right.
                 div()
                     .flex()
                     .items_end()
@@ -4794,7 +4876,8 @@ impl MainWindow {
                                     .flex()
                                     .items_center()
                                     .gap(px(6.0))
-                                    .text_size(px(11.0))
+                                    .text_size(t.fs_caption())
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(t.text_muted)
                                     .child(icon_svg(eyebrow_icon, 12.0, t.accent))
                                     .child(eyebrow_label),
@@ -4806,14 +4889,14 @@ impl MainWindow {
                                     .gap(px(12.0))
                                     .child(
                                         div()
-                                            .text_size(px(28.0))
-                                            .font_weight(FontWeight::EXTRA_BOLD)
+                                            .text_size(t.fs_display())
+                                            .font_weight(FontWeight::BOLD)
                                             .text_color(t.text)
                                             .child(title),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
+                                            .text_size(t.fs_secondary())
                                             .text_color(t.text_secondary)
                                             .child(subtitle),
                                     ),
@@ -4970,8 +5053,11 @@ impl MainWindow {
                         ),
                 )
             })
-            .child(
-                // Row 2 (original control row): 播放全部 / 随机 / 批量管理 | 排序 chips ... search box.
+            .child({
+                // Row 2: playback/selection/tabs + sort + search. In compact
+                // mode sort and search wrap together onto their own line.
+                let sort_visible =
+                    self.nav != Nav::Library || library_tab == LibraryTab::Tracks;
                 div()
                     .mt(px(14.0))
                     .flex()
@@ -4980,175 +5066,144 @@ impl MainWindow {
                     .gap(px(8.0))
                     .child(
                         div()
-                            .id("lib-play")
-                            .h(px(32.0))
-                            .px(px(14.0))
-                            .rounded_full()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .bg(linear_gradient(
-                                135.0,
-                                linear_color_stop(t.accent_strong(), 0.0),
-                                linear_color_stop(t.accent, 1.0),
-                            ))
-                            .text_color(t.accent_text)
-                            .text_size(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .cursor_pointer()
-                            .hover(|s| s.opacity(0.92))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.library_tab != LibraryTab::Tracks {
-                                    this.play_visible_list(false);
-                                } else if let Some(index) = first_index {
-                                    this.play_index(index);
-                                } else {
-                                    this.show_toast("当前列表没有可播放曲目".into());
-                                }
-                                cx.notify();
-                            }))
-                            .child(icon_svg("play-fill", 13.0, t.accent_text))
-                            .child("播放全部"),
-                    )
-                    .child(
-                        div()
-                            .id("lib-shuffle")
-                            .h(px(32.0))
-                            .px(px(12.0))
-                            .rounded_full()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .bg(t.shade())
-                            .border_1()
-                            .border_color(t.border)
-                            .text_color(t.text)
-                            .text_size(px(12.0))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(t.shade_hover()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_shuffle(cx);
-                            }))
-                            .child(icon_svg("shuffle", 13.0, t.text))
-                            .child("随机"),
-                    )
-                    .when(self.nav != Nav::Library || library_tab == LibraryTab::Tracks, |s| {
-                        s.child(
-                            div()
-                                .id("lib-select")
-                                .h(px(32.0))
-                                .px(px(12.0))
-                                .rounded_full()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .bg(if selection_mode { t.accent_weak() } else { t.shade() })
-                                .border_1()
-                                .border_color(t.border)
-                                .text_color(if selection_mode { t.accent_strong() } else { t.text_secondary })
-                                .text_size(px(12.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.selection_mode = !this.selection_mode;
-                                    if !this.selection_mode {
-                                        this.selected.clear();
-                                    }
-                                    cx.notify();
-                                }))
-                                .child(icon_svg("list-checks", 13.0, if selection_mode { t.accent_strong() } else { t.text_secondary }))
-                                .child(if selection_mode { "完成" } else { "批量管理" }),
-                        )
-                    })
-                    .when(self.nav == Nav::Library, |this| {
-                        this.child(self.library_tab_chip(
-                            "lib-tab-tracks",
-                            "歌曲",
-                            LibraryTab::Tracks,
-                            cx,
-                        ))
-                        .child(self.library_tab_chip(
-                            "lib-tab-albums",
-                            "专辑",
-                            LibraryTab::Albums,
-                            cx,
-                        ))
-                        .child(self.library_tab_chip(
-                            "lib-tab-artists",
-                            "艺术家",
-                            LibraryTab::Artists,
-                            cx,
-                        ))
-                    })
-                    .when(self.nav != Nav::Library || library_tab == LibraryTab::Tracks, |s| {
-                        s.child(div().w(px(1.0)).h(px(14.0)).mx(px(4.0)).bg(t.border))
+                            .flex_wrap()
+                            .gap(px(8.0))
                             .child(
                                 div()
-                                    .mr(px(2.0))
-                                    .text_size(px(11.0))
-                                    .text_color(t.text_muted)
-                                    .child("排序"),
+                                    .id("lib-play")
+                                    .h(px(32.0))
+                                    .px(px(14.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .bg(t.primary_gradient())
+                                    .shadow(t.accent_glow())
+                                    .text_color(t.accent_text)
+                                    .text_size(t.fs_secondary())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .cursor_pointer()
+                                    .hover(|s| s.opacity(0.92))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.library_tab != LibraryTab::Tracks {
+                                            this.play_visible_list(false);
+                                        } else if let Some(index) = first_index {
+                                            this.play_index(index);
+                                        } else {
+                                            this.show_toast("当前列表没有可播放曲目".into());
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(icon_svg("play-fill", 13.0, t.accent_text))
+                                    .child("播放全部"),
                             )
-                            .children(
-                                [
-                                    (SortMode::Default, "默认", "lib-sort-def"),
-                                    (SortMode::Title, "标题", "lib-sort-title"),
-                                    (SortMode::Artist, "歌手", "lib-sort-artist"),
-                                    (SortMode::Duration, "时长", "lib-sort-dur"),
-                                ]
-                                .into_iter()
-                                .map(|(mode, label, id)| {
-                                    let selected = self.sort == mode;
+                            .child(
+                                div()
+                                    .id("lib-shuffle")
+                                    .h(px(32.0))
+                                    .px(px(12.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .bg(t.shade())
+                                    .border_1()
+                                    .border_color(t.border)
+                                    .text_color(t.text)
+                                    .text_size(t.fs_secondary())
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(t.shade_hover()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_shuffle(cx);
+                                    }))
+                                    .child(icon_svg("shuffle", 13.0, t.text))
+                                    .child("随机"),
+                            )
+                            .when(sort_visible, |s| {
+                                s.child(
                                     div()
-                                        .id(id)
-                                        .px(px(9.0))
-                                        .py(px(4.0))
+                                        .id("lib-select")
+                                        .h(px(32.0))
+                                        .px(px(12.0))
                                         .rounded_full()
-                                        .text_size(px(11.5))
-                                        .bg(if selected {
-                                            t.accent_weak()
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .text_color(if selected {
-                                            t.accent_strong()
-                                        } else {
-                                            t.text_secondary
-                                        })
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .bg(if selection_mode { t.accent_weak() } else { t.shade() })
+                                        .border_1()
+                                        .border_color(t.border)
+                                        .text_color(if selection_mode { t.accent_strong() } else { t.text_secondary })
+                                        .text_size(t.fs_secondary())
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(t.shade_hover()))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.sort = mode;
+                                        .hover(|s| s.bg(t.shade_hover()).text_color(t.text))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.selection_mode = !this.selection_mode;
+                                            if !this.selection_mode {
+                                                this.selected.clear();
+                                            }
                                             cx.notify();
                                         }))
-                                        .child(label)
-                                }),
-                            )
+                                        .child(icon_svg("list-checks", 13.0, if selection_mode { t.accent_strong() } else { t.text_secondary }))
+                                        .child(if selection_mode { "完成" } else { "批量管理" }),
+                                )
+                            })
+                            .when(self.nav == Nav::Library, |this| {
+                                this.child(self.library_tab_chip(
+                                    "lib-tab-tracks",
+                                    "歌曲",
+                                    LibraryTab::Tracks,
+                                    cx,
+                                ))
+                                .child(self.library_tab_chip(
+                                    "lib-tab-albums",
+                                    "专辑",
+                                    LibraryTab::Albums,
+                                    cx,
+                                ))
+                                .child(self.library_tab_chip(
+                                    "lib-tab-artists",
+                                    "艺术家",
+                                    LibraryTab::Artists,
+                                    cx,
+                                ))
+                            })
+                            .when(sort_visible && !m.compact, |s| {
+                                s.child(self.render_library_sort_controls(cx))
+                            }),
+                    )
+                    .when(m.compact, |s| s.child(div().w_full().h(px(0.0))))
+                    .when(m.compact && sort_visible, |s| {
+                        s.child(self.render_library_sort_controls(cx))
                     })
                     .child(div().flex_1())
-                    .child(self.render_library_search_box(cx)),
-            )
+                    .child(self.render_library_search_box(cx))
+            })
             .into_any_element()
     }
 
     fn render_table_header(&self) -> AnyElement {
         let t = self.theme;
+        let m = self.layout();
         div()
             .flex()
             .items_center()
             .w_full()
             .h(px(40.0))
-            .px(px(24.0))
+            .px(px(if m.compact { 16.0 } else { 24.0 }))
             .flex_shrink_0()
             .border_b_1()
             .border_color(t.border)
-            .text_size(px(11.0))
+            .text_size(t.fs_caption())
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(t.text_muted)
             .child(div().w(px(40.0)).child("#"))
             .child(div().flex_1().min_w(px(0.0)).child("歌曲"))
-            .child(div().w(px(180.0)).child("专辑"))
-            .child(div().w(px(100.0)).child("音质"))
+            .when(!m.compact, |s| {
+                s.child(div().w(px(180.0)).child("专辑"))
+                    .child(div().w(px(100.0)).child("音质"))
+            })
             .child(div().w(px(64.0)).text_align(gpui::TextAlign::Right).child("时长"))
             .child(div().w(px(64.0)).text_align(gpui::TextAlign::Right).child("操作"))
             .into_any_element()
@@ -5161,6 +5216,7 @@ impl MainWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = self.theme;
+        let m = self.layout();
         let track = &self.data.tracks[track_index];
         let is_current = self.current == Some(track_index);
         let playing = is_current && self.playing;
@@ -5190,7 +5246,7 @@ impl MainWindow {
             .flex()
             .items_center()
             .h(px(64.0))
-            .px(px(24.0))
+            .px(px(if m.compact { 16.0 } else { 24.0 }))
             .border_b_1()
             .border_color(t.border)
             .bg(if is_selected || is_current {
@@ -5200,10 +5256,17 @@ impl MainWindow {
             } else {
                 rgba(0x00000000)
             })
-            .text_size(px(13.0))
+            .text_size(t.fs_body())
             .cursor_pointer()
             .when(row_hovered, |s| {
-                s.border_color(t.accent_soft).shadow_md()
+                // Accent-tinted border + shadow so hover feedback follows the
+                // active theme accent instead of a neutral black drop shadow.
+                s.border_color(t.accent_soft).shadow(vec![gpui::BoxShadow::new(
+                    px(0.0),
+                    px(3.0),
+                    t.accent_weak().into(),
+                )
+                .blur_radius(px(12.0))])
             })
             .on_hover({
                 let hover_weak = hover_weak.clone();
@@ -5254,7 +5317,7 @@ impl MainWindow {
                     .justify_center()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(t.fs_secondary())
                             .text_color(if is_current { t.accent } else { t.text_muted })
                             .when(!self.selection_mode && !artist_hovered, |s| {
                                 s.group_hover(group_key.clone(), |s| s.opacity(0.0))
@@ -5288,7 +5351,8 @@ impl MainWindow {
                                         )))
                                         .size(px(26.0))
                                         .rounded_full()
-                                        .bg(t.accent)
+                                        .bg(t.primary_gradient())
+                                        .shadow(t.accent_glow())
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -5350,7 +5414,7 @@ impl MainWindow {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(13.5))
+                                    .text_size(t.fs_subtitle())
                                     .when(is_current, |s| s.font_weight(FontWeight::SEMIBOLD))
                                     .text_color(title_color)
                                     .truncate()
@@ -5365,7 +5429,7 @@ impl MainWindow {
                                     .py(px(1.0))
                                     .ml(px(-4.0))
                                     .rounded(px(4.0))
-                                    .text_size(px(12.0))
+                                    .text_size(t.fs_secondary())
                                     .text_color(if artist_hovered {
                                         t.accent_strong()
                                     } else {
@@ -5374,6 +5438,12 @@ impl MainWindow {
                                     .when(artist_hovered, |s| {
                                         s.bg(t.accent_weak())
                                             .font_weight(FontWeight::MEDIUM)
+                                            .shadow(vec![gpui::BoxShadow::new(
+                                                px(0.0),
+                                                px(2.0),
+                                                t.accent_weak().into(),
+                                            )
+                                            .blur_radius(px(8.0))])
                                     })
                                     .truncate()
                                     .cursor_pointer()
@@ -5416,40 +5486,42 @@ impl MainWindow {
                             ),
                     ),
             )
-            .child(
-                div()
-                    .id(SharedString::from(format!("row-album-{track_index}")))
-                    .w(px(180.0))
-                    .pr(px(12.0))
-                    .text_size(px(12.5))
-                    .text_color(t.text_secondary)
-                    .truncate()
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(t.accent_strong()))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.open_library_group(
-                            LibraryGroupKind::Album,
-                            album_name.clone(),
-                            window,
-                            cx,
-                        );
-                    }))
-                    .child(track.album.clone()),
-            )
-            .child(
-                div()
-                    .w(px(100.0))
-                    .pr(px(10.0))
-                    .text_size(px(11.5))
-                    .text_color(quality_color)
-                    .truncate()
-                    .child(track.quality.clone()),
-            )
+            .when(!m.compact, |s| {
+                s.child(
+                    div()
+                        .id(SharedString::from(format!("row-album-{track_index}")))
+                        .w(px(180.0))
+                        .pr(px(12.0))
+                        .text_size(t.fs_secondary())
+                        .text_color(t.text_secondary)
+                        .truncate()
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(t.accent_strong()))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_library_group(
+                                LibraryGroupKind::Album,
+                                album_name.clone(),
+                                window,
+                                cx,
+                            );
+                        }))
+                        .child(track.album.clone()),
+                )
+                .child(
+                    div()
+                        .w(px(100.0))
+                        .pr(px(10.0))
+                        .text_size(t.fs_caption())
+                        .text_color(quality_color)
+                        .truncate()
+                        .child(track.quality.clone()),
+                )
+            })
             .child(
                 div()
                     .w(px(64.0))
-                    .text_size(px(12.5))
+                    .text_size(t.fs_secondary())
                     .text_align(gpui::TextAlign::Right)
                     .text_color(t.text_muted)
                     .child(track.duration_text()),
@@ -5519,7 +5591,7 @@ impl MainWindow {
                         .bottom(px(10.0))
                         .w(px(3.0))
                         .rounded_full()
-                        .bg(t.accent),
+                        .bg(t.brand_gradient()),
                 )
             })
             .into_any_element()
@@ -5544,7 +5616,7 @@ impl MainWindow {
                 .child(icon_svg(icon, 30.0, t.text_muted))
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(t.fs_subtitle())
                         .text_color(t.text_secondary)
                         .child(hint),
                 )
@@ -5737,6 +5809,7 @@ impl MainWindow {
 
     fn render_library(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let m = self.layout();
         let show_grid = self.nav == Nav::Library
             && self.library_detail.is_none()
             && self.library_tab != LibraryTab::Tracks;
@@ -5754,7 +5827,7 @@ impl MainWindow {
                 .justify_center()
                 .gap_2()
                 .child(icon_svg("music-4", 30.0, t.text_muted))
-                .child(div().text_size(px(13.0)).text_color(t.text_secondary).child("这里还没有内容"))
+                .child(div().text_size(t.fs_subtitle()).text_color(t.text_secondary).child("这里还没有内容"))
                 .into_any_element()
         } else {
             let processor_indices = indices.clone();
@@ -5782,9 +5855,9 @@ impl MainWindow {
             .size_full()
             .child(
                 div()
-                    .px(px(32.0))
+                    .px(px(m.header_pad))
                     .pt(px(8.0))
-                    .pb(px(16.0))
+                    .pb(px(14.0))
                     .flex_shrink_0()
                     .child(self.render_library_header(cx))
                     .child(self.render_playlist_tools(cx)),
@@ -5796,7 +5869,7 @@ impl MainWindow {
                     .min_h(px(0.0))
                     .flex()
                     .flex_col()
-                    .px(px(24.0))
+                    .px(px(m.content_pad))
                     .pb(px(86.0))
                     .child(
                         div()
@@ -5805,8 +5878,11 @@ impl MainWindow {
                             .flex_col()
                             .flex_1()
                             .min_h(px(0.0))
-                            .rounded(px(24.0))
+                            .rounded(px(m.card_radius))
                             .bg(t.card_glass())
+                            .border_1()
+                            .border_color(t.border)
+                            .shadow(t.card_shadow())
                             .overflow_hidden()
                             .when(!show_grid && count > 0, |s| {
                                 s.child(self.render_table_header())
@@ -6046,10 +6122,17 @@ impl MainWindow {
                                             .into_any_element()
                                     }),
                             )
-                            .child(div().text_size(px(21.0)).text_color(t.text).child(title))
-                            .child(div().text_size(px(13.0)).text_color(t.text_secondary).child(artist))
-                            .child(div().text_size(px(12.0)).text_color(t.text_muted).child(album))
-                            .child(div().text_size(px(11.5)).text_color(t.text_muted).child(quality))
+                            .child(
+                                div()
+                                    .text_size(t.fs_title())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(t.text)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(div().text_size(t.fs_body()).text_color(t.text_secondary).child(artist))
+                            .child(div().text_size(t.fs_secondary()).text_color(t.text_muted).child(album))
+                            .child(div().text_size(t.fs_caption()).text_color(t.text_muted).child(quality))
                             .child(
                                 div()
                                     .flex()
@@ -6100,10 +6183,10 @@ impl MainWindow {
                                     .flex()
                                     .items_center()
                                     .justify_between()
-                                    .child(div().text_size(px(15.0)).text_color(t.text).child("歌词"))
+                                    .child(ui::section_title(t, "歌词"))
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
+                                            .text_size(t.fs_caption())
                                             .text_color(t.text_muted)
                                             .child(self.lyrics.as_ref().and_then(|payload| payload.source.clone()).unwrap_or_default()),
                                     ),
@@ -6373,7 +6456,11 @@ impl MainWindow {
                     .border_1()
                     .border_color(t.border)
                     .cursor_pointer()
-                    .hover(|this| this.bg(t.bg_hover))
+                    .hover(move |this| {
+                        this.bg(t.bg_hover)
+                            .border_color(t.accent_soft)
+                            .shadow(t.card_shadow())
+                    })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.open_online_card(card_for_click.clone());
                         cx.notify();
@@ -6383,16 +6470,17 @@ impl MainWindow {
                             .h(px(96.0))
                             .w_full()
                             .rounded(t.r_sm())
-                            .bg(t.accent_soft)
+                            .bg(t.brand_gradient())
                             .flex()
                             .items_center()
                             .justify_center()
                             .text_size(px(30.0))
-                            .text_color(t.accent)
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(t.accent_text)
                             .child(cover_text.to_string()),
                     )
-                    .child(div().text_size(px(12.5)).text_color(t.text).child(card.title))
-                    .child(div().text_size(px(10.5)).text_color(t.text_muted).child(card.subtitle))
+                    .child(div().text_size(t.fs_body()).font_weight(FontWeight::MEDIUM).text_color(t.text).truncate().child(card.title))
+                    .child(div().text_size(t.fs_caption()).text_color(t.text_muted).truncate().child(card.subtitle))
                     .into_any_element(),
             );
         }
@@ -6411,7 +6499,7 @@ impl MainWindow {
                 .flex_1()
                 .items_center()
                 .justify_center()
-                .text_size(px(14.0))
+                .text_size(t.fs_subtitle())
                 .text_color(t.text_muted)
                 .child("正在请求在线曲库…")
                 .into_any_element()
@@ -6424,7 +6512,7 @@ impl MainWindow {
                 .justify_center()
                 .gap_2()
                 .child(div().text_size(px(28.0)).text_color(t.text_muted).child("☁"))
-                .child(div().text_size(px(13.0)).text_color(t.text_secondary).child(error.clone()))
+                .child(div().text_size(t.fs_subtitle()).text_color(t.text_secondary).child(error.clone()))
                 .into_any_element()
         } else if results.is_empty() {
             div()
@@ -6437,7 +6525,7 @@ impl MainWindow {
                 .child(div().text_size(px(30.0)).text_color(t.text_muted).child("⌕"))
                 .child(
                     div()
-                        .text_size(px(13.0))
+                        .text_size(t.fs_subtitle())
                         .text_color(t.text_secondary)
                         .child("输入关键词搜索，或切换到榜单 / 推荐"),
                 )
@@ -6469,10 +6557,10 @@ impl MainWindow {
                             .flex()
                             .items_center()
                             .gap_3()
-                            .child(div().text_size(px(28.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(t.text).child("在线曲库"))
+                            .child(ui::page_title(t, "在线曲库"))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
+                                    .text_size(t.fs_caption())
                                     .text_color(t.text_muted)
                                     .child(if self.online_total > 0 {
                                         format!("{} 条结果", self.online_total)
@@ -6675,7 +6763,7 @@ impl MainWindow {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().text_size(px(28.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(t.text).child("下载管理"))
+                    .child(ui::page_title(t, "下载管理"))
                     .child(
                         ui::button("dl-refresh", "刷新列表", t, ui::ButtonKind::Secondary)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -6769,12 +6857,12 @@ impl MainWindow {
             .min_h(px(0.0))
             .gap_3()
             .overflow_y_scroll()
-            .child(div().text_size(px(28.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(t.text).child("在线音源"))
+            .child(ui::page_title(t, "在线音源"))
             .child(
                 ui::card(t)
                     .p(px(18.0))
                     .gap_3()
-                    .child(div().text_size(px(14.0)).text_color(t.text).child("Navidrome（Subsonic）"))
+                    .child(ui::section_title(t, "Navidrome（Subsonic）"))
                     .child(input_box(self.nav_server.clone().into_any_element()))
                     .child(
                         div()
@@ -6825,7 +6913,7 @@ impl MainWindow {
                 ui::card(t)
                     .p(px(18.0))
                     .gap_3()
-                    .child(div().text_size(px(14.0)).text_color(t.text).child("多平台扫码登录"))
+                    .child(ui::section_title(t, "多平台扫码登录"))
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -6950,17 +7038,12 @@ impl MainWindow {
             .gap_4()
             .pr(px(8.0))
             .overflow_y_scroll()
-            .child(div().text_size(px(28.0)).font_weight(FontWeight::EXTRA_BOLD).text_color(t.text).child("设置"))
+            .child(ui::page_title(t, "设置"))
             .child(
                 ui::card(t)
-                    .p(px(20.0))
+                    .p(px(self.layout().card_pad))
                     .gap_4()
-                    .child(
-                        div()
-                            .text_size(px(14.0))
-                            .text_color(t.text)
-                            .child("外观"),
-                    )
+                    .child(ui::section_title(t, "外观"))
                     .child(
                         div()
                             .flex()
@@ -6968,7 +7051,7 @@ impl MainWindow {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(13.0))
+                                    .text_size(t.fs_body())
                                     .text_color(t.text_secondary)
                                     .child("深色模式"),
                             )
@@ -6993,7 +7076,7 @@ impl MainWindow {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_size(px(13.0)).text_color(t.text_secondary).child("界面风格"))
+                            .child(div().text_size(t.fs_body()).text_color(t.text_secondary).child("界面风格"))
                             .child(
                                 div()
                                     .flex()
@@ -7017,7 +7100,7 @@ impl MainWindow {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child(div().text_size(px(13.0)).text_color(t.text_secondary).child("强调色"))
+                            .child(div().text_size(t.fs_body()).text_color(t.text_secondary).child("强调色"))
                             .child(
                                 div()
                                     .flex()
@@ -7027,9 +7110,9 @@ impl MainWindow {
                                     .max_w(px(360.0))
                                     .children(
                                         [
-                                            0xf0a24affu32, 0xe8823fff, 0xe8674aff, 0xd94f6eff, 0xb04a8fff,
-                                            0x8e6fd8ff, 0x6d6ee0ff, 0x3f8fd4ff, 0x3ba6c9ff, 0x3aa896ff,
-                                            0x2f9e7fff, 0x7ba85fff, 0x8f9a4dff, 0x6b7280ff, 0xa83f55ff,
+                                            0x4f46e5ffu32, 0x0891b2ff, 0x8b5cf6ff, 0xd946ef, 0xe8674aff,
+                                            0xd94f6eff, 0xb04a8fff, 0x6d6ee0ff, 0x3f8fd4ff, 0x3aa896ff,
+                                            0x2f9e7fff, 0x7ba85fff, 0x8f9a4dff, 0xf0a24aff, 0x6b7280ff,
                                         ]
                                         .iter()
                                         .map(|color| {
@@ -7067,12 +7150,49 @@ impl MainWindow {
                                     ),
                             ),
                     )
+                    .child(ui::divider(t))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(div().text_size(t.fs_body()).text_color(t.text_secondary).child("品牌配色"))
+                                    .child(div().text_size(t.fs_caption()).text_color(t.text_muted).child("主色用于操作与进度，辅助色用于渐变与氛围光")),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(div().size(px(18.0)).rounded_full().bg(t.accent).border_2().border_color(t.border))
+                                            .child(div().text_size(t.fs_caption()).text_color(t.text_secondary).child("主色")),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(div().size(px(18.0)).rounded_full().bg(t.accent_secondary).border_2().border_color(t.border))
+                                            .child(div().text_size(t.fs_caption()).text_color(t.text_secondary).child("辅助色")),
+                                    ),
+                            ),
+                    )
             )
             .child(
                 ui::card(t)
-                    .p(px(20.0))
+                    .p(px(self.layout().card_pad))
                     .gap_3()
-                    .child(div().text_size(px(14.0)).text_color(t.text).child("均衡器与播放"))
+                    .child(ui::section_title(t, "均衡器与播放"))
                     .child(
                         div()
                             .flex()
@@ -7216,9 +7336,9 @@ impl MainWindow {
             )
             .child(
                 ui::card(t)
-                    .p(px(20.0))
+                    .p(px(self.layout().card_pad))
                     .gap_3()
-                    .child(div().text_size(px(14.0)).text_color(t.text).child("音源音质"))
+                    .child(ui::section_title(t, "音源音质"))
                     .child(
                         div()
                             .flex()
@@ -7301,9 +7421,9 @@ impl MainWindow {
             )
             .child(
                 ui::card(t)
-                    .p(px(20.0))
+                    .p(px(self.layout().card_pad))
                     .gap_3()
-                    .child(div().text_size(px(14.0)).text_color(t.text).child("窗口与更新"))
+                    .child(ui::section_title(t, "窗口与更新"))
                     .child(
                         div()
                             .flex()
@@ -7371,7 +7491,7 @@ impl MainWindow {
                 ui::card(t)
                     .p(px(20.0))
                     .gap_3()
-                    .child(div().text_size(px(14.0)).text_color(t.text).child("存储与缓存"))
+                    .child(ui::section_title(t, "存储与缓存"))
                     .child(
                         div()
                             .text_size(px(12.5))
@@ -7410,7 +7530,7 @@ impl MainWindow {
                 ui::card(t)
                     .p(px(20.0))
                     .gap_3()
-                    .child(div().text_size(px(14.0)).text_color(t.text).child("全局快捷键"))
+                    .child(ui::section_title(t, "全局快捷键"))
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -7428,7 +7548,7 @@ impl MainWindow {
                 ui::card(t)
                     .p(px(20.0))
                     .gap_3()
-                    .child(div().text_size(px(14.0)).text_color(t.text).child("关于"))
+                    .child(ui::section_title(t, "关于"))
                     .child(
                         div()
                             .text_size(px(12.5))
@@ -7479,15 +7599,18 @@ impl MainWindow {
     }
 
     fn render_content(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let t = self.theme;
+        let m = self.layout();
+        let page_key = SharedString::from(format!("page-{}", self.page_key()));
         if matches!(self.nav, Nav::Library | Nav::Favorites | Nav::Recent | Nav::Playlist(_)) {
-            return div()
+            let page = div()
                 .flex()
                 .flex_col()
                 .flex_1()
                 .min_w(px(0.0))
                 .h_full()
-                .child(self.render_library(window, cx))
-                .into_any_element();
+                .child(self.render_library(window, cx));
+            return ui::animate_enter(page, page_key, 8.0).into_any_element();
         }
         let body = match self.nav {
             Nav::NowPlaying => self.render_now_playing(cx),
@@ -7497,9 +7620,9 @@ impl MainWindow {
             Nav::Downloads => self.render_downloads(cx),
             _ => self.render_library(window, cx),
         };
-        // ViewShell standard card: transparent header space + rounded-3xl glass.track-panel,
-        // bottom padding pb-[86px] leaves room for the floating player capsule.
-        div()
+        // Shared content card with responsive padding/radius and room for the
+        // floating player capsule below.
+        let page = div()
             .flex()
             .flex_col()
             .flex_1()
@@ -7507,7 +7630,7 @@ impl MainWindow {
             .min_h(px(0.0))
             .h_full()
             .pt(px(8.0))
-            .px(px(24.0))
+            .px(px(m.content_pad))
             .pb(px(86.0))
             .child(
                 div()
@@ -7515,19 +7638,23 @@ impl MainWindow {
                     .flex_col()
                     .flex_1()
                     .min_h(px(0.0))
-                    .p(px(24.0))
-                    .rounded(px(24.0))
-                    .bg(self.theme.card_glass())
+                    .p(px(m.card_pad))
+                    .rounded(px(m.card_radius))
+                    .bg(t.card_glass())
+                    .border_1()
+                    .border_color(t.border)
+                    .shadow(t.card_shadow())
                     .overflow_hidden()
                     .child(body),
-            )
-            .into_any_element()
+            );
+        ui::animate_enter(page, page_key, 8.0).into_any_element()
     }
 
     /// Original `PlayerBar.tsx` standard: floating rounded-[18px] 64px glass capsule
     /// positioned `bottom-0 right-0` with outer `px-6 pb-4 pt-1` and `left` following sidebar.
     fn render_player(&self, cx: &mut Context<Self>) -> AnyElement {
         let t = self.theme;
+        let m = self.layout();
         let track = self.current_track();
         // Borrow instead of deep-cloning the online track on every frame.
         let online = self.online_current.as_ref();
@@ -7616,32 +7743,32 @@ impl MainWindow {
             .absolute()
             .bottom_0()
             .right_0()
-            .left(if self.sidebar_open { px(236.0) } else { px(68.0) })
-            .px(px(24.0))
+            .left(px(m.sidebar_width))
+            .px(px(m.player_pad))
             .pb(px(16.0))
             .pt(px(4.0))
             .child(
                 div()
                     .h(px(64.0))
                     .w_full()
-                    .rounded(px(18.0))
+                    .rounded(px(20.0))
                     .flex()
                     .items_center()
-                    .pl(px(20.0))
-                    .pr(px(24.0))
-                    .gap(px(16.0))
+                    .pl(px(if m.compact { 12.0 } else { 16.0 }))
+                    .pr(px(if m.compact { 12.0 } else { 20.0 }))
+                    .gap(px(if m.compact { 10.0 } else { 16.0 }))
                     .bg(t.bar_bg())
                     .border_1()
-                    .border_color(t.border)
-                    .shadow_lg()
-                    // Left: cover + title/artist + like (w-[clamp(160px,23vw,260px)]).
+                    .border_color(t.border_strong)
+                    .shadow(t.floating_shadow())
+                    // Left: cover + title/artist + like.
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(12.0))
-                            .w(px(236.0))
-                            .min_w(px(150.0))
+                            .gap(px(if m.compact { 9.0 } else { 12.0 }))
+                            .w(px(m.player_info_width))
+                            .min_w(px(140.0))
                             .flex_shrink_0()
                             .child(
                                 div()
@@ -7666,8 +7793,8 @@ impl MainWindow {
                                     .min_w(px(0.0))
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
-                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_size(t.fs_body())
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(t.text)
                                             .truncate()
                                             .child(title),
@@ -7680,7 +7807,7 @@ impl MainWindow {
                                             .min_w(px(0.0))
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
+                                                    .text_size(t.fs_caption())
                                                     .text_color(t.text_muted)
                                                     .truncate()
                                                     .child(artist),
@@ -7691,38 +7818,40 @@ impl MainWindow {
                                                         .flex_shrink_0()
                                                         .px(px(5.0))
                                                         .py(px(1.0))
-                                                        .rounded(px(4.0))
+                                                        .rounded(px(5.0))
                                                         .bg(t.accent_weak())
                                                         .text_color(t.accent_strong())
-                                                        .text_size(px(9.5))
+                                                        .text_size(t.fs_micro())
                                                         .font_weight(FontWeight::SEMIBOLD)
                                                         .child(quality_badge.unwrap_or_default()),
                                                 )
                                             }),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .id("pl-like")
-                                    .size(px(30.0))
-                                    .rounded(px(8.0))
-                                    .flex_shrink_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_color(if liked { rgba(0xe0533fff) } else { t.text_muted })
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(t.shade_hover()))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(online) = this.online_current.clone() {
-                                            this.like_online_track(online);
-                                        } else if let Some(i) = this.current {
-                                            this.toggle_like(i);
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(icon_svg(if liked { "heart-fill" } else { "heart" }, 16.0, if liked { rgba(0xe0533fff) } else { t.text_muted })),
-                            ),
+                            .when(!m.compact, |s| {
+                                s.child(
+                                    div()
+                                        .id("pl-like")
+                                        .size(px(30.0))
+                                        .rounded(t.r_sm())
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .text_color(if liked { rgba(0xe0533fff) } else { t.text_muted })
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(t.shade_hover()))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if let Some(online) = this.online_current.clone() {
+                                                this.like_online_track(online);
+                                            } else if let Some(i) = this.current {
+                                                this.toggle_like(i);
+                                            }
+                                            cx.notify();
+                                        }))
+                                        .child(icon_svg(if liked { "heart-fill" } else { "heart" }, 16.0, if liked { rgba(0xe0533fff) } else { t.text_muted })),
+                                )
+                            }),
                     )
                     // Center: transport row + Playhead slider (max-w-[540px]).
                     .child(
@@ -7798,11 +7927,8 @@ impl MainWindow {
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .bg(linear_gradient(
-                                                135.0,
-                                                linear_color_stop(t.accent_strong(), 0.0),
-                                                linear_color_stop(t.accent, 1.0),
-                                            ))
+                                            .bg(t.primary_gradient())
+                                            .shadow(t.accent_glow())
                                             .text_color(t.accent_text)
                                             .cursor_pointer()
                                             .hover(|s| s.opacity(0.92))
@@ -7881,15 +8007,16 @@ impl MainWindow {
                             )
                             .child(
                                 div()
-                                    .w(px(440.0))
+                                    .w_full()
                                     .max_w(px(540.0))
+                                    .px(px(4.0))
                                     .flex()
                                     .items_center()
-                                    .gap(px(12.0))
+                                    .gap(px(10.0))
                                     .child(
                                         div()
                                             .w(px(34.0))
-                                            .text_size(px(11.0))
+                                            .text_size(t.fs_caption())
                                             .text_color(t.text_muted)
                                             .text_align(gpui::TextAlign::Right)
                                             .child(format_time(self.progress_ms)),
@@ -7922,7 +8049,7 @@ impl MainWindow {
                                                             .h_full()
                                                             .w(relative(progress))
                                                             .rounded_full()
-                                                            .bg(t.accent),
+                                                            .bg(t.brand_gradient()),
                                                     ),
                                             )
                                             .child(
@@ -7975,7 +8102,7 @@ impl MainWindow {
                                     .child(
                                         div()
                                             .w(px(34.0))
-                                            .text_size(px(11.0))
+                                            .text_size(t.fs_caption())
                                             .text_color(t.text_muted)
                                             .text_align(gpui::TextAlign::Left)
                                             .child(format_time(dur)),
@@ -7989,13 +8116,13 @@ impl MainWindow {
                             .items_center()
                             .justify_end()
                             .gap(px(6.0))
-                            .w(px(258.0))
+                            .w(px(if m.show_player_extras { 258.0 } else { 124.0 }))
                             .flex_shrink_0()
                             .child(
                                 div()
                                     .id("pl-lyrics")
                                     .size(px(36.0))
-                                    .rounded(px(10.0))
+                                    .rounded(t.r_sm())
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -8011,12 +8138,13 @@ impl MainWindow {
                                     }))
                                     .child("词"),
                             )
-                            .child(
+                            .when(m.show_player_extras, |s| {
+                                s.child(
                                 div()
                                     .id("pl-speed")
                                     .w(px(38.0))
                                     .h(px(36.0))
-                                    .rounded(px(10.0))
+                                    .rounded(t.r_sm())
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -8030,12 +8158,13 @@ impl MainWindow {
                                         cx.notify();
                                     }))
                                     .child(speed_label),
-                            )
+                                )
+                            })
                             .child(
                                 div()
                                     .id("pl-vol")
                                     .size(px(36.0))
-                                    .rounded(px(10.0))
+                                    .rounded(t.r_sm())
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -8054,11 +8183,12 @@ impl MainWindow {
                                     }))
                                     .child(icon_svg(vol_icon, 15.0, if self.vol_popover_open { t.accent } else { t.text_secondary })),
                             )
-                            .child(
+                            .when(m.show_player_extras, |s| {
+                                s.child(
                                 div()
                                     .id("pl-sleep")
                                     .size(px(36.0))
-                                    .rounded(px(10.0))
+                                    .rounded(t.r_sm())
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -8076,12 +8206,14 @@ impl MainWindow {
                                         cx.notify();
                                     }))
                                     .child(icon_svg("timer", 15.0, if self.sleep_menu_open || self.sleep_deadline.is_some() { t.accent } else { t.text_secondary })),
-                            )
-                            .child(
+                                )
+                            })
+                            .when(m.show_player_extras, |s| {
+                                s.child(
                                 div()
                                     .id("pl-mini")
                                     .size(px(36.0))
-                                    .rounded(px(10.0))
+                                    .rounded(t.r_sm())
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -8093,13 +8225,14 @@ impl MainWindow {
                                         cx.notify();
                                     }))
                                     .child(icon_svg("picture-in-picture-2", 16.0, t.text_secondary)),
-                            )
+                                )
+                            })
                             .child(
                                 div()
                                     .id("pl-queue")
                                     .relative()
                                     .size(px(36.0))
-                                    .rounded(px(10.0))
+                                    .rounded(t.r_sm())
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -8353,7 +8486,7 @@ impl MainWindow {
                     .flex()
                     .flex_col()
                     .gap(px(16.0))
-                    .child(div().text_size(px(16.0)).font_weight(FontWeight::BOLD).text_color(t.text).child("新建歌单"))
+                    .child(ui::section_title(t, "新建歌单"))
                     .child(
                         div()
                             .h(px(38.0))
@@ -9331,6 +9464,7 @@ fn cover_thumb_path(cover: impl AsRef<std::path::Path>) -> std::path::PathBuf {
 }
 
 fn toast_overlay(t: Theme, message: SharedString) -> gpui::Div {
+    let id = SharedString::from(format!("toast-{message}"));
     div()
         .absolute()
         .bottom(px(104.0))
@@ -9338,7 +9472,37 @@ fn toast_overlay(t: Theme, message: SharedString) -> gpui::Div {
         .right_0()
         .flex()
         .justify_center()
-        .child(ui::toast(t, message))
+        .child(ui::animate_enter(ui::toast(t, message), id, 10.0))
+}
+
+/// Static ambient brand blooms behind the shell. Painted before content so
+/// they add depth without intercepting pointer events or animating forever.
+fn ambient_backdrop(t: Theme) -> AnyElement {
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .top(px(-200.0))
+                .left(px(-160.0))
+                .size(px(560.0))
+                .rounded_full()
+                .bg(t.glow_primary()),
+        )
+        .child(
+            div()
+                .absolute()
+                .bottom(px(-240.0))
+                .right(px(-140.0))
+                .size(px(620.0))
+                .rounded_full()
+                .bg(t.glow_secondary()),
+        )
+        .into_any_element()
 }
 
 fn icon_svg(name: &str, size: f32, color: gpui::Rgba) -> AnyElement {
@@ -9841,10 +10005,19 @@ impl MainWindow {
 
 impl Render for MainWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.viewport_width
+            .set(window.viewport_size().width.as_f32());
         if self.mini_mode {
+            let mini_theme = self.theme;
             let mut root = div()
                 .relative()
+                .flex()
+                .flex_col()
                 .size_full()
+                .font_family(mini_theme.font_family())
+                .text_size(mini_theme.fs_body())
+                .line_height(relative(1.45))
+                .text_color(mini_theme.text)
                 .child(self.render_mini(window, cx))
                 .child(self.slider_drag_guard(cx));
             if let Some((message, _)) = &self.toast {
@@ -9873,7 +10046,9 @@ impl Render for MainWindow {
             .flex_col()
             .size_full()
             .bg(t.background())
-                        .font_family("sans-serif")
+            .font_family(t.font_family())
+            .text_size(t.fs_body())
+            .line_height(relative(1.45))
             .text_color(t.text)
             .key_context("RGmusic")
             .track_focus(&self.focus_handle)
@@ -9894,8 +10069,9 @@ impl Render for MainWindow {
             .on_action(cx.listener(Self::on_toggle_theme))
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_quit))
-            // Original root shell: h-3 (12px) top drag spacer, then flex-1 row [Sidebar + main].
-            // Titlebar and floating PlayerBar are absolute overlays outside layout flow.
+            // Ambient brand blooms sit behind the shell; the drag spacer keeps
+            // the frameless window draggable, then the flex row hosts sidebar + main.
+            .child(ambient_backdrop(t))
             .child(with_window_drag(
                 div()
                     .id("top-drag-spacer")

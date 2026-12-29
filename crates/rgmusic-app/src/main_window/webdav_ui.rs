@@ -1,7 +1,7 @@
 //! WebDAV 目录浏览器界面（在线曲库 WebDAV 视图）与服务器管理卡（在线音源页）。
 
 use gpui::prelude::*;
-use gpui::{div, px, AnyElement, Context, FontWeight, SharedString};
+use gpui::{div, px, AnyElement, Context, SharedString};
 
 use crate::online::OnlineSource;
 use crate::ui;
@@ -93,7 +93,7 @@ impl MainWindow {
                     .flex_col()
                     .items_center()
                     .gap_3()
-                    .child(div().text_size(px(14.0)).text_color(t.text).child("尚未添加 WebDAV 服务器"))
+                    .child(ui::section_title(t, "尚未添加 WebDAV 服务器"))
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -219,16 +219,10 @@ impl MainWindow {
                             .flex()
                             .items_center()
                             .gap_3()
+                            .child(ui::page_title(t, "WebDAV 音乐库"))
                             .child(
                                 div()
-                                    .text_size(px(28.0))
-                                    .font_weight(FontWeight::EXTRA_BOLD)
-                                    .text_color(t.text)
-                                    .child("WebDAV 音乐库"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
+                                    .text_size(t.fs_caption())
                                     .text_color(t.text_muted)
                                     .child("点击曲目播放，自然播完自动切换当前目录下一首"),
                             ),
@@ -404,10 +398,10 @@ impl MainWindow {
         ui::card(t)
             .p(px(18.0))
             .gap_3()
-            .child(div().text_size(px(14.0)).text_color(t.text).child("WebDAV 网盘 / NAS 音乐"))
+            .child(ui::section_title(t, "WebDAV 网盘 / NAS 音乐"))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(t.fs_secondary())
                     .text_color(t.text_muted)
                     .child("支持 Basic / Digest 认证与坚果云等网盘；密码存入系统凭据管理器，同名 .lrc 与目录封面自动加载，支持在线缓存播放与下载入库。"),
             )

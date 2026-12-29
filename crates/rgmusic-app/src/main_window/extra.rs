@@ -1076,10 +1076,10 @@ impl MainWindow {
         let mut card = ui::card(t)
             .p(px(18.0))
             .gap_3()
-            .child(div().text_size(px(14.0)).text_color(t.text).child("自定义 URL 音频音源"))
+            .child(ui::section_title(t, "自定义 URL 音频音源"))
             .child(
                 div()
-                    .text_size(px(12.0))
+                    .text_size(t.fs_secondary())
                     .text_color(t.text_muted)
                     .child("支持音频文件直链（mp3/flac 等，不支持 m3u8）；可直接播放或保存到列表。"),
             )
@@ -1484,8 +1484,8 @@ impl MainWindow {
         if !hotkeys.failed.is_empty() {
             col = col.child(
                 div()
-                    .text_size(px(11.5))
-                    .text_color(gpui::rgb(0xd97706))
+                    .text_size(t.fs_caption())
+                    .text_color(t.warning)
                     .child(format!("部分热键注册失败（可能被占用）：{}", hotkeys.failed.join("、"))),
             );
         }

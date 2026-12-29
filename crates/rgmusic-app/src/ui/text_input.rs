@@ -6,9 +6,11 @@ use gpui::{
     EntityInputHandler, FocusHandle, Focusable, GlobalElementId, LayoutId, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point, ShapedLine,
     SharedString, Style, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill,
-    point, prelude::*, px, relative, rgb, rgba, size,
+    point, prelude::*, px, relative, rgba, size,
 };
 use unicode_segmentation::*;
+
+use crate::theme::{BRAND_PRIMARY_DARK, BRAND_PRIMARY_LIGHT};
 
 actions!(
     text_input,
@@ -541,7 +543,7 @@ impl Element for TextElement {
         let style = window.text_style();
 
         let (display_text, text_color) = if content.is_empty() {
-            (input.placeholder.clone(), style.color.opacity(0.4))
+            (input.placeholder.clone(), style.color.opacity(0.5))
         } else {
             (content.clone(), style.color)
         };
@@ -607,6 +609,13 @@ impl Element for TextElement {
             }
         }
         let text_left = bounds.left() - scroll_offset;
+        // Brand-tinted cursor and selection follow light/dark text polarity
+        // without requiring every TextInput caller to pass the theme.
+        let (cursor_color, selection_color) = if style.color.l > 0.55 {
+            (rgba(BRAND_PRIMARY_DARK), rgba(0x818cf838))
+        } else {
+            (rgba(BRAND_PRIMARY_LIGHT), rgba(0x4f46e533))
+        };
         let (selection, cursor) = if selected_range.is_empty() {
             (
                 None,
@@ -615,7 +624,7 @@ impl Element for TextElement {
                         point(text_left + cursor_pos, bounds.top()),
                         size(px(2.), bounds.bottom() - bounds.top()),
                     ),
-                    rgb(0x3b82f6),
+                    cursor_color,
                 )),
             )
         } else {
@@ -631,7 +640,7 @@ impl Element for TextElement {
                             bounds.bottom(),
                         ),
                     ),
-                    rgba(0x3b82f634),
+                    selection_color,
                 )),
                 None,
             )
