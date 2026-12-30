@@ -166,6 +166,113 @@ pub fn set_window_maximizable(hwnd: isize, enabled: bool) {
 #[cfg(not(windows))]
 pub fn set_window_maximizable(_hwnd: isize, _enabled: bool) {}
 
+/// Enable/disable Win32 edge and corner resizing at runtime (mini mode).
+///
+/// GPUI 0.3 stores `is_resizable` as an immutable creation-time flag and uses
+/// it to answer `WM_NCHITTEST` for the top frame. Clearing `WS_THICKFRAME`
+/// alone therefore still leaves the top resize cursor and drag handle active,
+/// so we subclass the window procedure and rewrite resize hit codes to
+/// `HTCLIENT`. `HTCAPTION` (window dragging) and button hit codes are preserved.
+#[cfg(windows)]
+pub fn set_window_resizable(hwnd: isize, enabled: bool) {
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    // HWND -> (original WndProc, resizing allowed). Only the main window uses this.
+    static SUBCLASSES: Mutex<Option<HashMap<isize, (isize, bool)>>> = Mutex::new(None);
+
+    fn is_resize_hit(hit: isize) -> bool {
+        const RESIZE_HITS: [isize; 9] = [
+            HTSIZE as isize,
+            HTLEFT as isize,
+            HTRIGHT as isize,
+            HTTOP as isize,
+            HTTOPLEFT as isize,
+            HTTOPRIGHT as isize,
+            HTBOTTOM as isize,
+            HTBOTTOMLEFT as isize,
+            HTBOTTOMRIGHT as isize,
+        ];
+        RESIZE_HITS.contains(&hit)
+    }
+
+    unsafe extern "system" fn resize_guard_proc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let key = hwnd.0 as isize;
+        let entry = {
+            let guard = SUBCLASSES.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_ref().and_then(|m| m.get(&key)).copied()
+        };
+        let Some((original, allow_resize)) = entry else {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        };
+        let prev: WNDPROC = std::mem::transmute(original);
+        if msg == WM_NCHITTEST && !allow_resize {
+            let hit = CallWindowProcW(prev, hwnd, msg, wparam, lparam).0;
+            return LRESULT(if is_resize_hit(hit) { HTCLIENT as isize } else { hit });
+        }
+        if msg == WM_NCDESTROY {
+            let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, original);
+            if let Ok(mut guard) = SUBCLASSES.lock() {
+                if let Some(map) = guard.as_mut() {
+                    map.remove(&key);
+                }
+            }
+        }
+        CallWindowProcW(prev, hwnd, msg, wparam, lparam)
+    }
+
+    let hwnd = HWND(hwnd as *mut _);
+    unsafe {
+        let mut style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
+        if enabled {
+            style |= WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0;
+        } else {
+            style &= !(WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0);
+        }
+        let _ = SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+
+        let key = hwnd.0 as isize;
+        {
+            let mut guard = SUBCLASSES.lock().unwrap_or_else(|e| e.into_inner());
+            let map = guard.get_or_insert_with(HashMap::new);
+            if let Some((_, allow)) = map.get_mut(&key) {
+                *allow = enabled;
+            } else {
+                let original = SetWindowLongPtrW(
+                    hwnd,
+                    GWLP_WNDPROC,
+                    resize_guard_proc as *const () as usize as isize,
+                );
+                if original != 0 {
+                    map.insert(key, (original, enabled));
+                }
+            }
+        }
+
+        // Recompute the non-client area and cursor immediately so resize borders
+        // and handles disappear or return without waiting for a repaint.
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_window_resizable(_hwnd: isize, _enabled: bool) {}
+
 /// Toggle the maximized/restored state of a window.
 ///
 /// GPUI 0.3 on Windows implements `Window::zoom_window()` as a one-way

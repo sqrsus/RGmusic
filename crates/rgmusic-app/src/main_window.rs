@@ -3099,9 +3099,9 @@ impl MainWindow {
                     let hwnd = self.hwnd;
                     cx.spawn(async move |_this, _cx| {
                         // Leaving mini mode also releases the always-on-top state
-                        // and restores the OS maximize box.
+                        // and restores OS edge/corner resizing and maximize box.
                         rgmusic_platform::win::set_window_topmost(hwnd, false);
-                        rgmusic_platform::win::set_window_maximizable(hwnd, true);
+                        rgmusic_platform::win::set_window_resizable(hwnd, true);
                         rgmusic_platform::win::set_window_rect(
                             hwnd,
                             geometry.x,
@@ -3123,10 +3123,10 @@ impl MainWindow {
             #[cfg(windows)]
             {
                 let hwnd = self.hwnd;
-                // Mini mode must never be OS-maximized; the restore icon exits
-                // mini mode instead.
+                // Mini mode is a fixed-size card: no OS edge/corner resizing and
+                // no maximize box; the restore icon exits mini mode instead.
                 cx.spawn(async move |_this, _cx| {
-                    rgmusic_platform::win::set_window_maximizable(hwnd, false);
+                    rgmusic_platform::win::set_window_resizable(hwnd, false);
                 })
                 .detach();
             }
@@ -10282,6 +10282,34 @@ mod tests {
         assert!(src.contains(".track_scroll(&self.track_list_scroll)"));
         assert!(src.contains("self.sync_track_reveal();"));
         assert!(src.contains("ScrollStrategy::Nearest"));
+    }
+
+    #[test]
+    fn mini_mode_disables_window_resizing_without_affecting_normal_mode() {
+        let mw = include_str!("main_window.rs");
+        let disable = ["set_window_", "resizable(hwnd, false)"].concat();
+        let enable = ["set_window_", "resizable(hwnd, true)"].concat();
+        assert!(mw.contains(&disable));
+        assert!(mw.contains(&enable));
+        let legacy = ["set_window_", "maximizable"].concat();
+        assert!(!mw.contains(&legacy));
+
+        let win = include_str!("../../rgmusic-platform/src/win.rs");
+        for needle in [
+            "WS_THICKFRAME",
+            "GWLP_WNDPROC",
+            "WM_NCHITTEST",
+            "WM_NCDESTROY",
+            "HTCLIENT",
+            "HTLEFT",
+            "HTBOTTOMRIGHT",
+        ] {
+            assert!(win.contains(needle), "missing {needle}");
+        }
+        // HTCAPTION must never be rewritten to HTCLIENT, or dragging breaks.
+        let start = win.find("fn is_resize_hit").unwrap();
+        let end = win.find("unsafe extern \"system\" fn resize_guard_proc").unwrap();
+        assert!(!win[start..end].contains("HTCAPTION"));
     }
 
     #[test]
