@@ -13,8 +13,8 @@ use gpui::prelude::*;
 use gpui::{
     anchored, canvas, deferred, div, img, linear_color_stop, linear_gradient, px, relative, rgba, svg, uniform_list, Anchor, AnyElement, App, Bounds,
     Context, Entity, FocusHandle, Focusable, Image, ImageFormat, ImageSource, ObjectFit, IntoElement, MouseButton, SharedString, point, size,
-    Stateful, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds,
-    FontWeight, WindowHandle, WindowKind, WindowOptions,
+    ScrollStrategy, Stateful, TitlebarOptions, UniformListScrollHandle, Window,
+    WindowBackgroundAppearance, WindowBounds, FontWeight, WindowHandle, WindowKind, WindowOptions,
 };
 
 use rgmusic_platform::hotkeys::HotkeyAction;
@@ -383,6 +383,12 @@ pub struct MainWindow {
         Option<(u64, Vec<i64>, std::rc::Rc<Vec<(i64, SharedString, String)>>)>,
     >,
     last_db_shrink: Instant,
+    /// Scroll handle shared by the `track-list` uniform list across library /
+    /// favorites / recent / playlist views, used to reveal the playing track.
+    track_list_scroll: UniformListScrollHandle,
+    /// Last state for which a reveal was requested; prevents repeated scrolling
+    /// on unrelated frames or when the user scrolls manually.
+    track_reveal_key: Option<TrackRevealKey>,
     vol_popover_open: bool,
     /// Track row currently under the pointer, and the artist label within it.
     /// The artist takes precedence so hovering the artist tag highlights the
@@ -491,6 +497,27 @@ enum LibraryGroupKind {
 struct LibraryDetail {
     kind: LibraryGroupKind,
     name: String,
+}
+
+/// State that determines which row the playing track occupies in the visible
+/// track list. Changes to any field require a fresh reveal, while unrelated
+/// frames (progress ticks, hover, manual scrolling) leave the list untouched.
+#[derive(Clone, PartialEq, Eq)]
+struct TrackRevealKey {
+    current: Option<usize>,
+    nav: Nav,
+    library_tab: LibraryTab,
+    library_detail: Option<(LibraryGroupKind, String)>,
+    query: String,
+    sort: SortMode,
+    data_rev: u64,
+}
+
+/// Position of the playing track inside the currently visible (filtered/sorted)
+/// list, or `None` if the track is outside the active filter or group.
+fn position_of_track(indices: &[usize], current: Option<usize>) -> Option<usize> {
+    let current = current?;
+    indices.iter().position(|&index| index == current)
 }
 
 #[derive(Debug, Clone)]
@@ -911,6 +938,8 @@ impl MainWindow {
             library_groups_cache: std::cell::RefCell::new(None),
             queue_items_cache: std::cell::RefCell::new(None),
             last_db_shrink: Instant::now(),
+            track_list_scroll: UniformListScrollHandle::new(),
+            track_reveal_key: None,
             vol_popover_open: false,
             hovered_track_row: None,
             hovered_track_artist: None,
@@ -3563,6 +3592,51 @@ impl MainWindow {
         *self.filter_cache.borrow_mut() = None;
     }
 
+    fn track_reveal_key(&self) -> TrackRevealKey {
+        TrackRevealKey {
+            current: self.current,
+            nav: self.nav,
+            library_tab: self.library_tab,
+            library_detail: self
+                .library_detail
+                .as_ref()
+                .map(|d| (d.kind, d.name.clone())),
+            query: self.query.clone(),
+            sort: self.sort,
+            data_rev: self.data_rev,
+        }
+    }
+
+    /// Bring the playing track into view using the shared `track-list` handle.
+    /// `Nearest` is non-strict: a fully visible row never moves, and an off-screen
+    /// row is revealed with minimal scrolling clamped to the list bounds.
+    /// When the track is outside the current filter/group, any pending reveal is
+    /// cleared so the list keeps its scroll position and never jumps.
+    fn reveal_current_track(&self) {
+        let indices = self.filtered_indices();
+        if let Some(pos) = position_of_track(&indices, self.current) {
+            self.track_list_scroll
+                .scroll_to_item(pos, ScrollStrategy::Nearest);
+        } else {
+            self.track_list_scroll
+                .0
+                .borrow_mut()
+                .deferred_scroll_to_item = None;
+        }
+    }
+
+    /// Called from `Render`: requests a reveal only when the playing track or
+    /// the visible list identity actually changes (track switch, navigation
+    /// back to a list view, filter/group/search/sort change, library refresh).
+    fn sync_track_reveal(&mut self) {
+        let key = self.track_reveal_key();
+        if self.track_reveal_key.as_ref() == Some(&key) {
+            return;
+        }
+        self.track_reveal_key = Some(key);
+        self.reveal_current_track();
+    }
+
     fn switch_library_tab(&mut self, tab: LibraryTab, cx: &mut Context<Self>) {
         if self.library_tab == tab && self.library_detail.is_none() {
             return;
@@ -5843,6 +5917,7 @@ impl MainWindow {
                         .collect::<Vec<_>>()
                 }),
             )
+            .track_scroll(&self.track_list_scroll)
             .flex_1()
             .min_h(px(0.0))
             .into_any_element()
@@ -10039,6 +10114,11 @@ impl Render for MainWindow {
             }
             return root.into_any_element();
         }
+        // Reveal the playing track on track switch, navigation back to a list
+        // view, filter/group/search/sort change, or library refresh. Because the
+        // key includes `nav`, leaving and returning to a list always re-requests
+        // the reveal even when the track and list contents are unchanged.
+        self.sync_track_reveal();
         let t = self.theme;
         div()
             .relative()
@@ -10178,6 +10258,30 @@ mod tests {
         assert_eq!(super::format_time_compact(31_000), "0:31");
         assert_eq!(super::format_time_compact(250_000), "4:10");
         assert_eq!(super::format_time_compact(3_661_000), "61:01");
+    }
+
+    #[test]
+    fn position_of_track_resolves_filtered_list_rows() {
+        // Filtered/sorted indices map list rows to track indices, not track ids.
+        let indices = [12, 3, 27, 8];
+        assert_eq!(super::position_of_track(&indices, Some(8)), Some(3));
+        assert_eq!(super::position_of_track(&indices, Some(3)), Some(1));
+        assert_eq!(super::position_of_track(&indices, Some(12)), Some(0));
+    }
+
+    #[test]
+    fn position_of_track_stays_stable_when_track_outside_filter() {
+        assert_eq!(super::position_of_track(&[1, 2, 3], Some(99)), None);
+        assert_eq!(super::position_of_track(&[], Some(0)), None);
+        assert_eq!(super::position_of_track(&[1, 2, 3], None), None);
+    }
+
+    #[test]
+    fn track_list_reveal_is_wired_to_shared_scroll_handle() {
+        let src = include_str!("main_window.rs");
+        assert!(src.contains(".track_scroll(&self.track_list_scroll)"));
+        assert!(src.contains("self.sync_track_reveal();"));
+        assert!(src.contains("ScrollStrategy::Nearest"));
     }
 
     #[test]
