@@ -166,22 +166,36 @@ pub fn set_window_maximizable(hwnd: isize, enabled: bool) {
 #[cfg(not(windows))]
 pub fn set_window_maximizable(_hwnd: isize, _enabled: bool) {}
 
+// HWND -> (original WndProc, resizing allowed, locked outer frame size).
+// Only the main window is subclassed through this map.
+#[cfg(windows)]
+static RESIZE_GUARDS: std::sync::Mutex<
+    Option<std::collections::HashMap<isize, (isize, bool, Option<(i32, i32)>)>>,
+> = std::sync::Mutex::new(None);
+
 /// Enable/disable Win32 edge and corner resizing at runtime (mini mode).
 ///
 /// GPUI 0.3 stores `is_resizable` as an immutable creation-time flag and uses
-/// it to answer `WM_NCHITTEST` for the top frame. Clearing `WS_THICKFRAME`
-/// alone therefore still leaves the top resize cursor and drag handle active,
-/// so we subclass the window procedure and rewrite resize hit codes to
-/// `HTCLIENT`. `HTCAPTION` (window dragging) and button hit codes are preserved.
+/// it to answer `WM_NCHITTEST` for the top frame. We therefore subclass the
+/// window procedure instead of mutating `GWL_STYLE`:
+///
+/// * Clearing `WS_THICKFRAME` + `SWP_FRAMECHANGED` changes the non-client
+///   border thickness, while GPUI caches `WindowBorderOffset` at creation time
+///   (only refreshed on DPI/system-setting changes). The mismatch makes the
+///   window jump in size when `WM_SIZE` / `WM_NCCALCSIZE` runs and Windows
+///   normalizes the frame during a move loop (dragging the title bar grew the
+///   mini window). Keeping the frame geometry untouched avoids that entirely.
+/// * `WM_NCHITTEST` rewrite resize hits to `HTCLIENT`, so no resize cursor or
+///   drag handle appears, while `HTCAPTION` (window dragging) and button hits
+///   are preserved.
+/// * `WM_GETMINMAXINFO` locks `ptMinTrackSize` and `ptMaxTrackSize` to the
+///   mini outer frame size, so Windows cannot resize the window while it is
+///   being dragged.
+/// * `WM_SYSCOMMAND(SC_MAXIMIZE)` and caption double-click are suppressed.
 #[cfg(windows)]
 pub fn set_window_resizable(hwnd: isize, enabled: bool) {
-    use std::collections::HashMap;
-    use std::sync::Mutex;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::UI::WindowsAndMessaging::*;
-
-    // HWND -> (original WndProc, resizing allowed). Only the main window uses this.
-    static SUBCLASSES: Mutex<Option<HashMap<isize, (isize, bool)>>> = Mutex::new(None);
 
     fn is_resize_hit(hit: isize) -> bool {
         const RESIZE_HITS: [isize; 9] = [
@@ -206,20 +220,54 @@ pub fn set_window_resizable(hwnd: isize, enabled: bool) {
     ) -> LRESULT {
         let key = hwnd.0 as isize;
         let entry = {
-            let guard = SUBCLASSES.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = RESIZE_GUARDS.lock().unwrap_or_else(|e| e.into_inner());
             guard.as_ref().and_then(|m| m.get(&key)).copied()
         };
-        let Some((original, allow_resize)) = entry else {
+        let Some((original, allow_resize, locked_size)) = entry else {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         };
         let prev: WNDPROC = std::mem::transmute(original);
-        if msg == WM_NCHITTEST && !allow_resize {
-            let hit = CallWindowProcW(prev, hwnd, msg, wparam, lparam).0;
-            return LRESULT(if is_resize_hit(hit) { HTCLIENT as isize } else { hit });
+        if !allow_resize {
+            match msg {
+                WM_NCHITTEST => {
+                    let hit = CallWindowProcW(prev, hwnd, msg, wparam, lparam).0;
+                    return LRESULT(if is_resize_hit(hit) { HTCLIENT as isize } else { hit });
+                }
+                WM_GETMINMAXINFO => {
+                    let size = locked_size.unwrap_or_else(|| {
+                        let mut rect = RECT::default();
+                        if GetWindowRect(hwnd, &mut rect).is_ok() {
+                            (rect.right - rect.left, rect.bottom - rect.top)
+                        } else {
+                            (0, 0)
+                        }
+                    });
+                    if size.0 > 0 && size.1 > 0 {
+                        let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                        info.ptMinTrackSize = POINT { x: size.0, y: size.1 };
+                        info.ptMaxTrackSize = POINT { x: size.0, y: size.1 };
+                        info.ptMaxSize = POINT { x: size.0, y: size.1 };
+                        return LRESULT(0);
+                    }
+                }
+                WM_SYSCOMMAND => {
+                    if (wparam.0 & 0xFFF0) == (SC_MAXIMIZE as usize & 0xFFF0) {
+                        return LRESULT(0);
+                    }
+                }
+                WM_NCLBUTTONDBLCLK if wparam.0 as u32 == HTCAPTION as u32 => {
+                    return LRESULT(0);
+                }
+                WM_SETCURSOR if (lparam.0 as u32 & 0xFFFF) != HTCLIENT as u32 => {
+                    let _ = SetCursor(LoadCursorW(None, IDC_ARROW).ok());
+                    return LRESULT(1);
+                }
+                _ => {}
+            }
         }
         if msg == WM_NCDESTROY {
             let _ = SetWindowLongPtrW(hwnd, GWLP_WNDPROC, original);
-            if let Ok(mut guard) = SUBCLASSES.lock() {
+            if let Ok(mut guard) = RESIZE_GUARDS.lock() {
                 if let Some(map) = guard.as_mut() {
                     map.remove(&key);
                 }
@@ -230,48 +278,68 @@ pub fn set_window_resizable(hwnd: isize, enabled: bool) {
 
     let hwnd = HWND(hwnd as *mut _);
     unsafe {
-        let mut style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        if enabled {
-            style |= WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0;
-        } else {
-            style &= !(WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0);
-        }
-        let _ = SetWindowLongW(hwnd, GWL_STYLE, style as i32);
-
         let key = hwnd.0 as isize;
-        {
-            let mut guard = SUBCLASSES.lock().unwrap_or_else(|e| e.into_inner());
-            let map = guard.get_or_insert_with(HashMap::new);
-            if let Some((_, allow)) = map.get_mut(&key) {
-                *allow = enabled;
-            } else {
-                let original = SetWindowLongPtrW(
-                    hwnd,
-                    GWLP_WNDPROC,
-                    resize_guard_proc as *const () as usize as isize,
-                );
-                if original != 0 {
-                    map.insert(key, (original, enabled));
-                }
+        let mut guard = RESIZE_GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(std::collections::HashMap::new);
+        if let Some((_, allow, locked)) = map.get_mut(&key) {
+            *allow = enabled;
+            *locked = if enabled { None } else { *locked };
+        } else {
+            let original = SetWindowLongPtrW(
+                hwnd,
+                GWLP_WNDPROC,
+                resize_guard_proc as *const () as usize as isize,
+            );
+            if original != 0 {
+                map.insert(key, (original, enabled, None));
             }
         }
-
-        // Recompute the non-client area and cursor immediately so resize borders
-        // and handles disappear or return without waiting for a repaint.
-        let _ = SetWindowPos(
-            hwnd,
-            None,
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-        );
     }
 }
 
 #[cfg(not(windows))]
 pub fn set_window_resizable(_hwnd: isize, _enabled: bool) {}
+
+/// Fix the locked outer frame size used while resizing is disabled.
+///
+/// `width` / `height` are the desired *client* size in logical pixels; the
+/// current non-client border thickness is added so the locked `WM_GETMINMAXINFO`
+/// track size matches the exact frame produced by GPUI's `Window::resize`.
+/// Call immediately after `set_window_resizable(hwnd, false)` in the same
+/// synchronous block to avoid any window where the lock uses stale bounds.
+#[cfg(windows)]
+pub fn set_window_locked_client_size(hwnd: isize, width: f32, height: f32) {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+    let hwnd = HWND(hwnd as *mut _);
+    unsafe {
+        let mut window = RECT::default();
+        let mut client = RECT::default();
+        if GetWindowRect(hwnd, &mut window).is_err() || GetClientRect(hwnd, &mut client).is_err() {
+            return;
+        }
+        let dx = (window.right - window.left) - (client.right - client.left);
+        let dy = (window.bottom - window.top) - (client.bottom - client.top);
+        let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
+        let locked = (
+            (width * scale).round() as i32 + dx,
+            (height * scale).round() as i32 + dy,
+        );
+        let key = hwnd.0 as isize;
+        let mut guard = RESIZE_GUARDS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = guard.as_mut() {
+            if let Some((_, allow, locked_size)) = map.get_mut(&key) {
+                if !*allow {
+                    *locked_size = Some(locked);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn set_window_locked_client_size(_hwnd: isize, _width: f32, _height: f32) {}
 
 /// Toggle the maximized/restored state of a window.
 ///

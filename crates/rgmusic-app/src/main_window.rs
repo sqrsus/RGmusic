@@ -3127,6 +3127,7 @@ impl MainWindow {
                 // no maximize box; the restore icon exits mini mode instead.
                 cx.spawn(async move |_this, _cx| {
                     rgmusic_platform::win::set_window_resizable(hwnd, false);
+                    rgmusic_platform::win::set_window_locked_client_size(hwnd, 360.0, 118.0);
                 })
                 .detach();
             }
@@ -10310,6 +10311,27 @@ mod tests {
         let start = win.find("fn is_resize_hit").unwrap();
         let end = win.find("unsafe extern \"system\" fn resize_guard_proc").unwrap();
         assert!(!win[start..end].contains("HTCAPTION"));
+
+        // Dragging a mini window must not grow it: the frame style is left
+        // untouched and WM_GETMINMAXINFO locks the track size to the mini frame.
+        let body_start = win.find("pub fn set_window_resizable(hwnd: isize, enabled: bool)").unwrap();
+        let body_end = win.find("pub fn set_window_locked_client_size").unwrap();
+        let body = &win[body_start..body_end];
+        for needle in [
+            "WM_GETMINMAXINFO",
+            "ptMinTrackSize",
+            "ptMaxTrackSize",
+            "ptMaxSize",
+            "WM_SYSCOMMAND",
+            "WM_NCLBUTTONDBLCLK",
+            "WM_SETCURSOR",
+        ] {
+            assert!(body.contains(needle), "missing {needle}");
+        }
+        for forbidden in ["WS_THICKFRAME", "SWP_FRAMECHANGED", "GWL_STYLE"] {
+            assert!(!body.contains(forbidden), "must not mutate frame geometry: {forbidden}");
+        }
+        assert!(mw.contains("set_window_locked_client_size(hwnd, 360.0, 118.0)"));
     }
 
     #[test]
